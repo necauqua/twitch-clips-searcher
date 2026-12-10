@@ -9,7 +9,9 @@ written again in Rust (axum, maud, pinkie).
 - The browser keeps the clips (IndexedDB). The next fetch gets only the new
   clips. The Cache dialog shows the size of the cache of each streamer and
   deletes it.
-- The clips come as a stream, so the table fills while the fetch runs.
+- The clips come as a stream, so the list fills while the fetch runs.
+- The search box finds words in the titles. Type `by:` for a clipper and
+  `in:` for a category; they become pills.
 - Twitch gives at most about 1000 clips for one query. The server queries
   small time windows, so it gets all the clips. The first fetch of a
   streamer gets the newest 1,000 clips; "Load all clips" gets the rest,

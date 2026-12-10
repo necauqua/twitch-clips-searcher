@@ -37,9 +37,17 @@ for (const n of [10_000, 50_000, 200_000]) {
   time("sort: views", () => lib.sortClips([...all], f({ sort: "v", desc: true }), new Map()));
   time("sort: title (localeCompare)", () => lib.sortClips([...all], f({ sort: "t" }), new Map()), 1);
   time("sort: clipper (localeCompare)", () => lib.sortClips([...all], f({ sort: "c" }), new Map()), 1);
-  // the option lists of the selects, at each render
-  time("clipper options (map + sort)", () => {
-    const m = new Map(all.map((c) => [c.creator_id, c.creator_name]));
-    [...m].sort((a, b) => a[1].localeCompare(b[1]));
+  // the list of the clippers, after each change of the clips
+  const clippers = new Map();
+  time("clipper list (count + sort)", () => {
+    clippers.clear();
+    for (const c of all) {
+      const e = clippers.get(c.creator_id);
+      if (e) e.count++;
+      else clippers.set(c.creator_id, { id: c.creator_id, key: lib.normalize(c.creator_name), count: 1 });
+    }
+    [...clippers.values()].sort((a, b) => b.count - a.count);
   });
+  const entries = [...clippers.values()].sort((a, b) => b.count - a.count);
+  time("suggestions: by:clipper_1", () => lib.suggest(entries, "clipper_1"));
 }

@@ -1,6 +1,6 @@
 // The client: it keeps the clips of each streamer in IndexedDB, fetches the
 // clips that the cache does not have from /api/clips (a stream of events,
-// one JSON object on each line), and renders the table.
+// one JSON object on each line), and renders the clip cards.
 //
 // IndexedDB ("clipsearch"):
 // - streamers: {id, login, display_name, created, coverage, fetched, count,
@@ -28,6 +28,8 @@ const RENDER_INTERVAL = 250;
 /** The time from the last change of a filter input to the render. */
 const FILTER_DELAY = 50;
 
+const PAGE_SIZE_KEY = "clipsearch:page-size";
+
 const $ = (id) => document.getElementById(id);
 const login = document.body.dataset.login || null;
 
@@ -39,13 +41,12 @@ const state = {
   /** The names of the games, by id. */
   games: new Map(),
   filters: lib.decodeFilters(new URLSearchParams(location.search).get("f")),
-  /** The ids of the clips with an open embed. */
-  embedded: new Set(),
   /** The AbortController of the running fetch. */
   fetching: null,
   /**
    * The version of the clips and the game names: each change of them
-   * (see changed) makes the sorted clips and the option lists again.
+   * (see changed) makes the sorted clips and the lists of the clippers and
+   * the categories again.
    */
   version: 0,
 };
@@ -449,50 +450,58 @@ function renderAfterInput() {
 }
 
 /**
- * The clips sorted by the sort of the filters, and the option lists of the
- * selects. They change only with the clips (state.version) and the sort,
- * so that a render only filters the sorted clips (the filter keeps the
- * order).
+ * The clips sorted by the sort of the filters, and the clippers and the
+ * categories of the clips. They change only with the clips (state.version)
+ * and the sort, so that a render only filters the sorted clips (the filter
+ * keeps the order).
  */
-const derived = { version: -1, sort: null, sorted: [], categories: [], clippers: [] };
+const derived = {
+  version: -1,
+  sort: null,
+  sorted: [],
+  /** The entries of lib.suggest: {id, name, key, count}, most clips first. */
+  categories: [],
+  clippers: [],
+  /** The clippers, by id (the names of the pills). */
+  clipperById: new Map(),
+};
+
+const NO_CATEGORY = "(no category)";
+
+const categoryName = (id) => (id === "" ? NO_CATEGORY : (state.games.get(id) ?? id));
+
+/** The lists of the clippers and the categories, for the current clips. */
+function updateLists() {
+  if (derived.version === state.version) return;
+  const categories = new Map();
+  const clippers = new Map();
+  const add = (map, id, name) => {
+    const entry = map.get(id);
+    if (entry) entry.count++;
+    else map.set(id, { id, name, key: lib.normalize(name), count: 1 });
+  };
+  for (const c of state.clips.values()) {
+    add(categories, c.game, categoryName(c.game));
+    add(clippers, c.creator_id, c.creator_name);
+  }
+  const byCount = (a, b) => b.count - a.count || lib.compareText(a.name, b.name);
+  derived.categories = [...categories.values()].sort(byCount);
+  derived.clippers = [...clippers.values()].sort(byCount);
+  derived.clipperById = clippers;
+  // the sorted clips are for an older version
+  derived.sort = null;
+  derived.version = state.version;
+}
 
 function sortedClips(f) {
+  updateLists();
   const { sort, desc } = lib.effectiveSort(f);
   const sortKey = `${sort}${desc}`;
-  if (derived.version !== state.version) {
-    const categories = new Map();
-    const clippers = new Map();
-    for (const c of state.clips.values()) {
-      categories.set(c.game, state.games.get(c.game) ?? "");
-      clippers.set(c.creator_id, c.creator_name);
-    }
-    const byName = (a, b) => lib.compareText(a[1], b[1]);
-    derived.categories = [...categories].sort(byName);
-    derived.clippers = [...clippers].sort(byName);
-  }
-  if (derived.version !== state.version || derived.sort !== sortKey) {
+  if (derived.sort !== sortKey) {
     derived.sorted = lib.sortClips([...state.clips.values()], f, state.games);
-    derived.version = state.version;
     derived.sort = sortKey;
   }
   return derived.sorted;
-}
-
-/** The entries of the options of each select, to see when they changed. */
-const optionEntries = new WeakMap();
-
-/** The options of a select: the entries are [id, name] (see sortedClips). */
-function setOptions(select, any, entries, value) {
-  if (optionEntries.get(select) !== entries) {
-    optionEntries.set(select, entries);
-    const options = [new Option(any, "")];
-    for (const [id, name] of entries) {
-      // "" is "any", so a clip without a category has "_"
-      options.push(new Option(name || "(none)", id === "" ? "_" : id));
-    }
-    select.replaceChildren(...options);
-  }
-  select.value = value === null ? "" : value === "" ? "_" : value;
 }
 
 function render() {
@@ -500,6 +509,7 @@ function render() {
   const started = performance.now();
   const streamer = state.streamer;
   $("clips").hidden = !streamer;
+  $("cache-start").hidden = Boolean(streamer);
   if (!streamer) return;
   const f = state.filters;
   const sorted = sortedClips(f);
@@ -516,87 +526,142 @@ function render() {
   const complete = coverage.length === 1 && coverage[0][0] <= first;
   $("load-all").hidden = coverage.length === 0 || complete;
 
-  setOptions($("f-category"), "Any Category", derived.categories, f.category);
-  setOptions($("f-clipper"), "Any Clipper", derived.clippers, f.clipper);
+  renderPills();
+  $("clear-filters").disabled = !lib.hasFilters(f);
 
   const filtered = lib.applyFilters(sorted, f);
   $("shown").textContent = filtered.length.toLocaleString();
-  const last = lib.lastPage(filtered.length);
+  const last = lib.lastPage(filtered.length, pageSize);
   const page = Math.min(f.page, last);
-  const start = (page - 1) * lib.PAGE_SIZE;
-  $("rows").replaceChildren(...filtered.slice(start, start + lib.PAGE_SIZE).map(row));
+  const start = (page - 1) * pageSize;
+  renderCards(filtered.slice(start, start + pageSize));
 
   for (const pager of document.querySelectorAll(".pager")) renderPager(pager, page, last);
+  checkWrap();
   const { sort, desc } = lib.effectiveSort(f);
   for (const a of document.querySelectorAll("[data-sort]")) {
-    const mark = a.nextElementSibling;
-    mark.textContent = a.dataset.sort === sort ? (desc ? " ▼" : " ▲") : "";
+    const active = a.dataset.sort === sort;
+    a.classList.toggle("active", active);
+    a.querySelector(".sort-mark").textContent = active ? (desc ? " ▼" : " ▲") : "";
   }
   renderTime = performance.now() - started;
 }
 
-const template = $("row").content.firstElementChild;
+const template = $("card").content.firstElementChild;
 
-function embed(clip) {
-  const iframe = document.createElement("iframe");
-  const params = new URLSearchParams({ clip: clip.id, parent: location.hostname });
-  iframe.src = `https://clips.twitch.tv/embed?${params}`;
-  iframe.allowFullscreen = true;
-  return iframe;
+/** A click that the browser does by itself: a new tab, a new window. */
+const ownClick = (e) => e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey;
+
+const clipUrl = (clip) => `https://clips.twitch.tv/${encodeURIComponent(clip.id)}`;
+
+/**
+ * The cards of the page, by clip id: {element, clip}. A render keeps the
+ * card of a clip that stays on the page, so that its thumbnail does not
+ * load again (a new lazy image is empty for a moment, and the list
+ * blinks).
+ */
+let cards = new Map();
+
+/** Shows the cards of the clips; the same cards in the same order do not change. */
+function renderCards(clips) {
+  const next = new Map();
+  const elements = clips.map((clip) => {
+    let entry = cards.get(clip.id);
+    if (!entry) entry = card();
+    fillCard(entry, clip);
+    next.set(clip.id, entry);
+    return entry.element;
+  });
+  cards = next;
+  const container = $("cards");
+  const children = container.children;
+  const same = children.length === elements.length && elements.every((e, i) => children[i] === e);
+  if (!same) container.replaceChildren(...elements);
 }
 
-function thumbnail(clip, url) {
-  const a = document.createElement("a");
-  a.className = "thumb";
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
-  a.href = url;
-  const img = document.createElement("img");
-  img.loading = "lazy";
-  img.alt = "";
-  img.src = clip.thumbnail;
-  a.append(img);
-  return a;
+/** A new card, without a clip (see fillCard); its links use its current clip. */
+function card() {
+  const entry = { element: template.cloneNode(true), clip: null };
+  const $$ = (selector) => entry.element.querySelector(selector);
+  $$(".thumb").addEventListener("click", (e) => {
+    if (ownClick(e)) return;
+    e.preventDefault();
+    play(entry.clip);
+  });
+  $$(".category").addEventListener("click", (e) => {
+    e.preventDefault();
+    setFilters({ categories: [entry.clip.game] });
+  });
+  $$(".clipper").addEventListener("click", (e) => {
+    e.preventDefault();
+    setFilters({ clippers: [entry.clip.creator_id] });
+  });
+  return entry;
 }
 
-function row(clip) {
-  const tr = template.cloneNode(true);
-  const url = `https://clips.twitch.tv/${encodeURIComponent(clip.id)}`;
-  const title = tr.querySelector(".title");
-  title.href = url;
+/** Writes the clip into a card; only what changed (the image not again). */
+function fillCard(entry, clip) {
+  const $$ = (selector) => entry.element.querySelector(selector);
+  const set = (element, key, value) => {
+    if (element[key] !== value) element[key] = value;
+  };
+  entry.clip = clip;
+  const url = clipUrl(clip);
+  const title = $$(".title");
+  set(title, "href", url);
+  set(title, "textContent", clip.title);
+  const thumb = $$(".thumb");
+  set(thumb, "href", url);
+  thumb.setAttribute("aria-label", `Play ${clip.title}`);
+  // the src property is the absolute URL, like the thumbnail
+  set(thumb.querySelector("img"), "src", clip.thumbnail);
+  const duration = $$(".duration");
+  set(duration, "textContent", lib.formatDuration(clip.duration));
+  set(duration, "title", `${clip.duration} s`);
+  set($$(".views"), "textContent", `${clip.views.toLocaleString()} views`);
+  set($$(".category"), "textContent", categoryName(clip.game));
+  set($$(".clipper"), "textContent", clip.creator_name);
+  const date = $$(".date");
+  const created = new Date(clip.created * 1000);
+  set(date, "dateTime", created.toISOString());
+  set(date, "textContent", created.toLocaleString());
+}
+
+// --- Player dialog
+
+const player = $("player");
+
+function play(clip) {
+  const title = $("player-title");
+  title.href = clipUrl(clip);
   title.textContent = clip.title;
-  const media = tr.querySelector(".thumb");
-  media.replaceWith(state.embedded.has(clip.id) ? embed(clip) : thumbnail(clip, url));
-  const toggle = tr.querySelector(".embed input");
-  toggle.checked = state.embedded.has(clip.id);
-  toggle.addEventListener("change", () => {
-    const cell = toggle.closest("td");
-    const current = cell.lastElementChild;
-    if (toggle.checked) {
-      state.embedded.add(clip.id);
-      current.replaceWith(embed(clip));
-    } else {
-      state.embedded.delete(clip.id);
-      current.replaceWith(thumbnail(clip, url));
-    }
-  });
-  tr.querySelector(".duration").textContent = `${clip.duration}s`;
-  tr.querySelector(".views").textContent = clip.views.toLocaleString();
-  const category = tr.querySelector(".category");
-  category.textContent = state.games.get(clip.game) ?? "";
-  category.addEventListener("click", (e) => {
-    e.preventDefault();
-    setFilters({ category: clip.game });
-  });
-  const clipper = tr.querySelector(".clipper");
-  clipper.textContent = clip.creator_name;
-  clipper.addEventListener("click", (e) => {
-    e.preventDefault();
-    setFilters({ clipper: clip.creator_id });
-  });
-  tr.querySelector(".date").textContent = new Date(clip.created * 1000).toLocaleString();
-  return tr;
+  const iframe = document.createElement("iframe");
+  const params = new URLSearchParams({ clip: clip.id, parent: location.hostname, autoplay: "true" });
+  iframe.src = `https://clips.twitch.tv/embed?${params}`;
+  iframe.allow = "autoplay; fullscreen";
+  $("player-frame").replaceChildren(iframe);
+  player.showModal();
 }
+
+$("player-close").addEventListener("click", () => player.close());
+// no sound after the close
+player.addEventListener("close", () => $("player-frame").replaceChildren());
+
+/**
+ * The upper toolbar: the sort links at the left and the pager at the
+ * right on one line, or each on its own line in the middle ("wrapped").
+ * The width of its parts changes with the fonts and the page numbers, so
+ * the page measures it (after each render and each change of its size).
+ */
+const topToolbar = $("top-toolbar");
+
+function checkWrap() {
+  const [sort, pager] = topToolbar.children;
+  const wrapped = !pager.hidden && pager.offsetTop >= sort.offsetTop + sort.offsetHeight;
+  topToolbar.classList.toggle("wrapped", wrapped);
+}
+
+new ResizeObserver(checkWrap).observe(topToolbar);
 
 function renderPager(pager, page, last) {
   const nums = lib.pageNums(page, last);
@@ -628,8 +693,11 @@ function renderPager(pager, page, last) {
 
 // --- Filters and the URL
 
+const search = $("f-title");
+const suggestions = $("suggestions");
+
 const inputs = {
-  title: $("f-title"),
+  title: search,
   from: $("f-from"),
   to: $("f-to"),
   dmin: $("f-dmin"),
@@ -669,12 +737,149 @@ function setFilters(changes, { keepPage = false, input = false } = {}) {
   }
 }
 
-const selectValue = (select) => (select.value === "" ? null : select.value === "_" ? "" : select.value);
-
 $("filters").addEventListener("input", () => {
-  const changes = { category: selectValue($("f-category")), clipper: selectValue($("f-clipper")) };
+  const changes = {};
   for (const [key, input] of Object.entries(inputs)) changes[key] = input.value;
   setFilters(changes, { input: true });
+});
+
+// --- The pills and the suggestions of the search box
+
+/** The filter of each kind of token (see lib.activeToken). */
+const KINDS = {
+  by: { filter: "clippers", entries: () => derived.clippers },
+  in: { filter: "categories", entries: () => derived.categories },
+};
+
+function pill(kind, name, remove) {
+  const span = document.createElement("span");
+  span.className = `pill ${kind}`;
+  const label = document.createElement("span");
+  label.className = "kind";
+  label.textContent = `${kind} `;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "×";
+  button.setAttribute("aria-label", `Remove ${kind} ${name}`);
+  button.addEventListener("click", () => {
+    remove();
+    search.focus();
+  });
+  span.append(label, name, button);
+  return span;
+}
+
+/** Removes an id from the list of a filter. */
+function removeId(filter, id) {
+  setFilters({ [filter]: state.filters[filter].filter((x) => x !== id) });
+}
+
+function renderPills() {
+  const f = state.filters;
+  $("pills").replaceChildren(
+    ...f.clippers.map((id) =>
+      pill("by", derived.clipperById.get(id)?.name ?? id, () => removeId("clippers", id)),
+    ),
+    ...f.categories.map((id) => pill("in", categoryName(id), () => removeId("categories", id))),
+  );
+}
+
+/** The open list of suggestions: the token, the entries and the selected one. */
+let suggested = null;
+
+function closeSuggestions() {
+  suggested = null;
+  suggestions.hidden = true;
+  search.setAttribute("aria-expanded", "false");
+  search.removeAttribute("aria-activedescendant");
+}
+
+/** Shows the suggestions for the token at the caret, or closes them. */
+function updateSuggestions() {
+  const token =
+    document.activeElement === search ? lib.activeToken(search.value, search.selectionStart) : null;
+  if (!token) return closeSuggestions();
+  updateLists();
+  const kind = KINDS[token.kind];
+  const entries = lib.suggest(kind.entries(), token.query, new Set(state.filters[kind.filter]));
+  if (entries.length === 0) return closeSuggestions();
+  suggested = { token, entries, selected: 0 };
+  suggestions.replaceChildren(
+    ...entries.map((entry, i) => {
+      const li = document.createElement("li");
+      li.id = `suggestion-${i}`;
+      li.setAttribute("role", "option");
+      const count = document.createElement("span");
+      count.className = "count";
+      count.textContent = entry.count.toLocaleString();
+      li.append(entry.name, count);
+      // keeps the focus in the search box
+      li.addEventListener("pointerdown", (e) => e.preventDefault());
+      li.addEventListener("click", () => accept(i));
+      return li;
+    }),
+  );
+  suggestions.hidden = false;
+  search.setAttribute("aria-expanded", "true");
+  select(0);
+}
+
+function select(i) {
+  suggested.selected = i;
+  [...suggestions.children].forEach((li, j) => li.setAttribute("aria-selected", String(i === j)));
+  search.setAttribute("aria-activedescendant", `suggestion-${i}`);
+  suggestions.children[i].scrollIntoView({ block: "nearest" });
+}
+
+/** Adds the suggestion as a pill, and removes its token from the text. */
+function accept(i) {
+  const { token, entries } = suggested;
+  const filter = KINDS[token.kind].filter;
+  const text = search.value;
+  // one space between the words before and after the token
+  const before = text.slice(0, token.start).trimEnd();
+  const after = text.slice(token.end).trimStart();
+  const title = before && after ? `${before} ${after}` : before ? `${before} ` : after;
+  closeSuggestions();
+  setFilters({ title, [filter]: [...state.filters[filter], entries[i].id] });
+  const caret = before ? before.length + 1 : 0;
+  search.setSelectionRange(caret, caret);
+}
+
+search.addEventListener("input", updateSuggestions);
+search.addEventListener("focus", updateSuggestions);
+search.addEventListener("click", updateSuggestions);
+search.addEventListener("blur", closeSuggestions);
+
+search.addEventListener("keydown", (e) => {
+  if (suggested) {
+    const last = suggested.entries.length - 1;
+    if (e.key === "ArrowDown") select(suggested.selected === last ? 0 : suggested.selected + 1);
+    else if (e.key === "ArrowUp") select(suggested.selected === 0 ? last : suggested.selected - 1);
+    else if (e.key === "Enter" || e.key === "Tab") accept(suggested.selected);
+    else if (e.key === "Escape") closeSuggestions();
+    else return;
+    e.preventDefault();
+  } else if (
+    e.key === "Backspace" &&
+    search.selectionStart === 0 &&
+    search.selectionEnd === 0
+  ) {
+    // removes the last pill
+    const { clippers, categories } = state.filters;
+    if (categories.length) removeId("categories", categories[categories.length - 1]);
+    else if (clippers.length) removeId("clippers", clippers[clippers.length - 1]);
+  }
+});
+
+// the caret moved to another word
+search.addEventListener("keyup", (e) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) updateSuggestions();
+});
+
+// a click in the box, also outside of the text, goes to the text
+$("search").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) search.focus();
 });
 
 $("filters").addEventListener("reset", (e) => {
@@ -693,6 +898,21 @@ for (const a of document.querySelectorAll("[data-sort]")) {
 }
 
 // --- Fetch controls
+
+// --- Page size (a preference of the browser, not in the URL)
+
+const pageSizeSelect = $("page-size");
+let pageSize = Number(localStorage.getItem(PAGE_SIZE_KEY));
+if (!lib.PAGE_SIZES.includes(pageSize)) pageSize = lib.PAGE_SIZES[0];
+pageSizeSelect.replaceChildren(...lib.PAGE_SIZES.map((n) => new Option(String(n), String(n))));
+pageSizeSelect.value = String(pageSize);
+pageSizeSelect.addEventListener("change", () => {
+  const size = Number(pageSizeSelect.value);
+  const page = lib.pageAfterResize(state.filters.page, pageSize, size);
+  pageSize = size;
+  localStorage.setItem(PAGE_SIZE_KEY, String(size));
+  setFilters({ page }, { keepPage: true });
+});
 
 $("fetch-form").addEventListener("submit", (e) => {
   // the same streamer: fetch the new clips without a new page
@@ -803,32 +1023,39 @@ $("cache-clear-all").addEventListener("click", async () => {
   await renderCache();
 });
 
-$("cache-open").hidden = false;
-$("cache-open").addEventListener("click", () => {
-  dialog.showModal();
-  renderCache();
-});
+for (const button of document.querySelectorAll(".cache-open")) {
+  button.addEventListener("click", () => {
+    dialog.showModal();
+    renderCache();
+  });
+}
 $("cache-close").addEventListener("click", () => dialog.close());
 
-// A click on the backdrop closes the dialog, also in the browsers without
-// `closedby`. The backdrop click has the dialog as its target, and it is
-// outside of the box of the dialog; a selection that starts in the dialog
-// and ends outside of it does not close it.
-const outside = (e) => {
-  const box = dialog.getBoundingClientRect();
-  return (
-    e.target === dialog &&
-    (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)
-  );
-};
-let downOutside = false;
-dialog.addEventListener("pointerdown", (e) => {
-  downOutside = outside(e);
-});
-dialog.addEventListener("click", (e) => {
-  if (downOutside && outside(e)) dialog.close();
-  downOutside = false;
-});
+/**
+ * A click on the backdrop closes the dialog, also in the browsers without
+ * `closedby`. The backdrop click has the dialog as its target, and it is
+ * outside of the box of the dialog; a selection that starts in the dialog
+ * and ends outside of it does not close it.
+ */
+function closeOnBackdrop(dialog) {
+  const outside = (e) => {
+    const box = dialog.getBoundingClientRect();
+    return (
+      e.target === dialog &&
+      (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)
+    );
+  };
+  let downOutside = false;
+  dialog.addEventListener("pointerdown", (e) => {
+    downOutside = outside(e);
+  });
+  dialog.addEventListener("click", (e) => {
+    if (downOutside && outside(e)) dialog.close();
+    downOutside = false;
+  });
+}
+closeOnBackdrop(dialog);
+closeOnBackdrop(player);
 
 // --- Start
 
@@ -842,4 +1069,6 @@ if (login) {
   }
   render();
   update();
+} else {
+  render();
 }

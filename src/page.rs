@@ -12,6 +12,13 @@ use crate::asset::{self, Asset};
 /// The URL of the source code, in the header.
 pub const SOURCE_URL: &str = "https://github.com/necauqua/twitch-clips-searcher";
 
+/// The repository of the original version, in the footer.
+const ORIGINAL_URL: &str = "https://github.com/Grinnz/twitch-clips-searcher";
+
+/// The GitHub mark (from GitHub's Octicons, MIT license), in the color of
+/// the text.
+const GITHUB_MARK: &str = r#"<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>"#;
+
 /// The design tokens and the element defaults, not scoped to a component.
 /// The look follows Bootstrap 5, with a light and a dark scheme from the
 /// preference of the system.
@@ -24,6 +31,13 @@ const GLOBAL_CSS: &str = r#"
     --muted: light-dark(rgb(33 37 41 / 75%), rgb(222 226 230 / 75%));
     --border: light-dark(#dee2e6, #495057);
     --tertiary: light-dark(#f8f9fa, #2b3035);
+    --secondary-bg: light-dark(#e9ecef, #343a40);
+    --card: light-dark(#fff, #2b3035);
+    --by: light-dark(#cfe2ff, #031633);
+    --on-by: light-dark(#052c65, #9ec5fe);
+    --in: light-dark(#d1e7dd, #051b11);
+    --on-in: light-dark(#0a3622, #75b798);
+    --shadow: 0 0.5rem 1rem rgb(0 0 0 / 15%);
     --link: light-dark(#0d6efd, #6ea8fe);
     --link-hover: light-dark(#0a58ca, #8bb9fe);
     --primary: #0d6efd;
@@ -64,6 +78,31 @@ button:disabled { opacity: 0.65; pointer-events: none; }
 button.danger { background: var(--danger); border-color: var(--danger); }
 button.danger:hover { background: var(--danger-hover); border-color: var(--danger-hover); }
 button.small { padding: 0.25rem 0.5rem; border-radius: var(--radius-sm); font-size: 0.875rem; }
+/* a square button with only a sign (×) that deletes, as high as an input */
+button.icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: calc(2.25rem + 2px);
+    height: calc(2.25rem + 2px);
+    padding: 0;
+    border-color: var(--danger);
+    background: var(--danger);
+    font-size: 1.25rem;
+    line-height: 1;
+}
+button.icon:hover { border-color: var(--danger-hover); background: var(--danger-hover); }
+button.icon:disabled { border-color: var(--border); background: var(--bg); color: var(--muted); }
+/* the × that closes a dialog */
+button.close {
+    padding: 0 0.25rem;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font-size: 1.75rem;
+    line-height: 1;
+}
+button.close:hover { background: none; color: var(--emphasis); }
 input, select {
     padding: 0.375rem 0.75rem;
     border: 1px solid var(--border);
@@ -128,7 +167,10 @@ pub fn page(login: Option<&str>, error: Option<&str>) -> Markup {
         None => "Twitch Clips Searcher".to_owned(),
     };
     let import_map = format!(r#"{{"imports":{{"lib":"{}"}}}}"#, LIB.path());
+    // the content is not wider than this, in the middle of wide screens
     let style = css! {
+        max-width: 1320px;
+        margin: 0 auto;
         padding: 0 0.75rem;
     };
     html! {
@@ -144,22 +186,29 @@ pub fn page(login: Option<&str>, error: Option<&str>) -> Markup {
                 script type="module" src=(APP) {}
             }
             body data-login=[login] {
-                (navbar())
-                main .(style) {
-                    p {
-                        "Enter the username of a Twitch streamer to fetch their clips. "
-                        "Your browser keeps the clips, so the next fetch gets only the new clips."
+                div .(style) {
+                    (navbar())
+                    main {
+                        p {
+                            "Enter the username of a Twitch streamer to fetch their clips. "
+                            "The browser caches them, so better allow that storage permission."
+                        }
+                        p {
+                            "The clips are streamed, and Twitch can rate limit it for large streamers."
+                        }
+                        p {
+                            "After fetching clips, they can be searched, sorted, and filtered further. "
+                            "Clips are local and thus this is very fast once they are fetched, "
+                            "unless you have a potato PC."
+                        }
+                        noscript { p { "This site needs JavaScript." } }
+                        (fetch_form(login, error))
+                        (clips())
                     }
-                    p {
-                        "The first fetch gets the newest 1,000 clips. "
-                        "\"Load all clips\" gets the rest, until you stop it."
-                    }
-                    p { "After fetching clips, they can be searched, sorted, and filtered further." }
-                    noscript { p { "This site needs JavaScript." } }
-                    (fetch_form(login, error))
-                    (clips())
+                    (footer())
                 }
                 (cache_dialog())
+                (player_dialog())
             }
         }
     }
@@ -171,7 +220,7 @@ fn navbar() -> Markup {
         flex-wrap: wrap;
         align-items: center;
         gap: 1rem;
-        padding: 0.5rem 0.75rem;
+        padding: 0.5rem 0;
         margin-bottom: 1rem;
 
         .brand {
@@ -181,15 +230,42 @@ fn navbar() -> Markup {
             font-size: 1.25rem;
             text-decoration: none;
         }
-        .text {
+        .source {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.375rem;
             color: var(--muted);
+            text-decoration: none;
+        }
+        .source:hover {
+            color: var(--emphasis);
         }
     };
     html! {
         nav .(style) {
             a.brand href="/" { "Twitch Clips Searcher" }
-            button.small #cache-open type="button" hidden { "Cache" }
-            span.text { a target="_blank" rel="noopener noreferrer" href=(SOURCE_URL) { "Source" } }
+            a.source target="_blank" rel="noopener noreferrer" href=(SOURCE_URL) {
+                (PreEscaped(GITHUB_MARK)) "Source"
+            }
+        }
+    }
+}
+
+fn footer() -> Markup {
+    let style = css! {
+        padding: 1rem 0;
+        margin-top: 1rem;
+        border-top: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 0.875rem;
+        text-align: center;
+    };
+    html! {
+        footer .(style) {
+            s { "made" } " vibecoded by "
+            a href="https://necauq.ua" { "necauq.ua" }
+            ", original by "
+            a target="_blank" rel="noopener noreferrer" href=(ORIGINAL_URL) { "Grinnz" }
         }
     }
 }
@@ -208,6 +284,10 @@ fn form_row() -> &'static str {
         > * {
             flex: 0 0 auto;
         }
+        // a part on its own line
+        > .wide {
+            flex-basis: 100%;
+        }
         // like `form-control`: the full width of the column
         > * > input, > * > select {
             width: 100%;
@@ -216,13 +296,20 @@ fn form_row() -> &'static str {
             > * {
                 flex-basis: 100%;
             }
+            // the part at the end shares the line of the part before it
+            > .end {
+                flex-basis: auto;
+            }
+            > :has(+ .end) {
+                flex: 1 1 0;
+            }
         }
     };
     style.class
 }
 
-/// An input with a text before it, like `input-group` of Bootstrap.
-fn input_group(label: &str, input: Markup) -> Markup {
+/// Inputs with a text before them, like `input-group` of Bootstrap.
+fn input_group(label: &str, inputs: Markup) -> Markup {
     let style = css! {
         display: flex;
         align-items: stretch;
@@ -240,13 +327,19 @@ fn input_group(label: &str, input: Markup) -> Markup {
             flex: 1 1 auto;
             min-width: 0;
             margin-left: -1px;
+            border-radius: 0;
+        }
+        > input:last-child {
             border-radius: 0 var(--radius) var(--radius) 0;
+        }
+        > input:focus {
+            position: relative;
         }
     };
     html! {
         div .(style) {
             span.label { (label) }
-            (input)
+            (inputs)
         }
     }
 }
@@ -278,6 +371,10 @@ fn fetch_form(login: Option<&str>, error: Option<&str>) -> Markup {
                 }))
             }
             div { button #fetch-button type="submit" { "Fetch Clips" } }
+            // the start page has no clips section with its Cache button
+            div #cache-start hidden {
+                button.cache-open type="button" { "Cache" }
+            }
             div #status .(status) hidden {
                 span.spinner #spinner role="status" {}
                 // before the text, which changes its width while the clips come
@@ -303,6 +400,38 @@ fn clips() -> Markup {
             margin: 0;
         }
     };
+    let toolbar = css! {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem 1rem;
+        margin-bottom: 1rem;
+
+        .pager ul {
+            margin: 0;
+        }
+        .per-page {
+            margin-left: auto;
+            color: var(--muted);
+            font-size: 0.875rem;
+        }
+        .per-page select {
+            padding: 0.25rem 0.5rem;
+            font-size: 0.875rem;
+        }
+        // the parts are on two lines: each line in the middle (app.js
+        // sets the class, see watchWrap)
+        &.wrapped {
+            justify-content: center;
+        }
+    };
+    let cards = css! {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+        margin-bottom: 1rem;
+    };
     html! {
         section #clips hidden {
             div .(summary) {
@@ -319,66 +448,240 @@ fn clips() -> Markup {
                     title="Fetch all the cached clips again: new view counts, without deleted clips" {
                     "Refresh"
                 }
+                button.small.cache-open type="button" { "Cache" }
             }
             (filters())
-            (pager())
-            table {
-                thead {
-                    tr {
-                        (sort_header("t", "Clip"))
-                        (sort_header("d", "Duration"))
-                        (sort_header("v", "Views"))
-                        (sort_header("g", "Category"))
-                        (sort_header("c", "Clipper"))
-                        (sort_header("a", "Date"))
-                    }
-                }
-                tbody #rows {}
+            div #top-toolbar .(toolbar) {
+                (sort_bar())
+                (pager())
             }
-            (pager())
-            (row_template())
+            div #cards .(cards) {}
+            div .(toolbar) {
+                (pager())
+                label.per-page {
+                    select #page-size {}
+                    " per page"
+                }
+            }
+            (card_template())
         }
     }
 }
 
-fn sort_header(key: &str, text: &str) -> Markup {
+/// The links that sort the clips; a second click on the current one gives
+/// the other direction (see `lib.nextSort`).
+fn sort_bar() -> Markup {
+    let style = css! {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+
+        .label {
+            color: var(--muted);
+        }
+        .group {
+            display: flex;
+            flex-wrap: wrap;
+        }
+        a {
+            padding: 0.25rem 0.5rem;
+            margin-left: -1px;
+            border: 1px solid var(--border);
+            background: var(--bg);
+            font-size: 0.875rem;
+            text-decoration: none;
+            white-space: nowrap;
+        }
+        a:first-child {
+            margin-left: 0;
+            border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+        }
+        a:last-child {
+            border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+        }
+        a:hover {
+            background: var(--tertiary);
+        }
+        a.active {
+            position: relative;
+            border-color: var(--primary);
+            background: var(--primary);
+            color: var(--on-primary);
+        }
+        // the links on one line
+        @media (max-width: 575.98px) {
+            .label {
+                display: none;
+            }
+            .group {
+                flex-wrap: nowrap;
+            }
+        }
+    };
+    let link = |key: &str, text: &str| {
+        html! { a href="#" data-sort=(key) { (text) span.sort-mark {} } }
+    };
     html! {
-        th scope="col" {
-            a href="#" data-sort=(key) { (text) }
-            span.sort-mark {}
+        nav .(style) aria-label="Sort" {
+            span.label { "Sort:" }
+            div.group {
+                (link("a", "Date"))
+                (link("v", "Views"))
+                (link("d", "Duration"))
+                (link("t", "Title"))
+                (link("g", "Category"))
+                (link("c", "Clipper"))
+            }
         }
     }
 }
 
 fn filters() -> Markup {
     // the inputs have different sizes without it (with and without `max`)
-    let number = css! {
-        width: 9rem;
+    let numbers = css! {
+        input {
+            width: 6rem;
+        }
     };
     let date = css! {
-        > input {
+        input {
             width: 13rem;
         }
     };
     html! {
         form #filters .(form_row()) {
-            div { button.danger type="reset" { "Clear Filters" } }
-            div {
-                input #f-title type="search" placeholder="Search Titles" aria-label="Search Titles"
-                    title="All the words must be in the title. \"a phrase\" must be in it as it is; -word and -\"a phrase\" must not be in it. The case and the accents do not matter.";
-            }
-            div {
-                select #f-category aria-label="Category" { option value="" { "Any Category" } }
-            }
-            div {
-                select #f-clipper aria-label="Clipper" { option value="" { "Any Clipper" } }
-            }
+            (search())
             div .(date) { (input_group("From", html! { input #f-from type="datetime-local" aria-label="From"; })) }
             div .(date) { (input_group("To", html! { input #f-to type="datetime-local" aria-label="To"; })) }
-            div .(number) { input #f-dmin type="number" min="0" max="60" placeholder="Min (s)" aria-label="Min Seconds"; }
-            div .(number) { input #f-dmax type="number" min="0" max="60" placeholder="Max (s)" aria-label="Max Seconds"; }
-            div .(number) { input #f-vmin type="number" min="0" placeholder="Min Views" aria-label="Min Views"; }
-            div .(number) { input #f-vmax type="number" min="0" placeholder="Max Views" aria-label="Max Views"; }
+            div .(numbers) {
+                (input_group("Seconds", html! {
+                    input #f-dmin type="number" min="0" max="60" placeholder="min" aria-label="Min Seconds";
+                    input #f-dmax type="number" min="0" max="60" placeholder="max" aria-label="Max Seconds";
+                }))
+            }
+            div .(numbers) {
+                (input_group("Views", html! {
+                    input #f-vmin type="number" min="0" placeholder="min" aria-label="Min Views";
+                    input #f-vmax type="number" min="0" placeholder="max" aria-label="Max Views";
+                }))
+            }
+            div.end {
+                button.icon #clear-filters type="reset" aria-label="Clear filters" title="Clear filters" { "×" }
+            }
+        }
+    }
+}
+
+/// The search box: the title search, and the clippers and the categories
+/// as pills. "by:" and "in:" in the text show a list of the clippers and
+/// the categories to add (see `lib.activeToken`).
+fn search() -> Markup {
+    let style = css! {
+        position: relative;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.25rem;
+        padding: 0.25rem 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--bg);
+        cursor: text;
+
+        &:focus-within {
+            border-color: var(--focus-border);
+            box-shadow: 0 0 0 0.25rem var(--focus-ring);
+        }
+        #pills {
+            display: contents;
+        }
+        > input {
+            flex: 1 1 10rem;
+            min-width: 10rem;
+            padding: 0.125rem 0.25rem;
+            border: 0;
+            background: none;
+        }
+        > input:focus {
+            box-shadow: none;
+        }
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.25rem;
+            padding: 0 0.125rem 0 0.5rem;
+            border-radius: 1rem;
+            font-size: 0.875rem;
+            white-space: nowrap;
+        }
+        .pill.by {
+            background: var(--by);
+            color: var(--on-by);
+        }
+        .pill.in {
+            background: var(--in);
+            color: var(--on-in);
+        }
+        .pill .kind {
+            opacity: 0.75;
+        }
+        .pill > button {
+            padding: 0 0.375rem;
+            border: 0;
+            border-radius: 1rem;
+            background: none;
+            color: inherit;
+            line-height: 1.5;
+        }
+        .pill > button:hover {
+            background: rgb(127 127 127 / 25%);
+        }
+        #suggestions {
+            position: absolute;
+            top: calc(100% + 2px);
+            left: 0;
+            z-index: 10;
+            min-width: min(24rem, 100%);
+            max-height: 20rem;
+            margin: 0;
+            padding: 0.25rem 0;
+            overflow-y: auto;
+            list-style: none;
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            background: var(--bg);
+            box-shadow: var(--shadow);
+            cursor: default;
+        }
+        #suggestions li {
+            display: flex;
+            justify-content: space-between;
+            gap: 1rem;
+            padding: 0.25rem 0.75rem;
+            cursor: pointer;
+        }
+        #suggestions li .count {
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
+        }
+        #suggestions li[aria-selected="true"] {
+            background: var(--primary);
+            color: var(--on-primary);
+        }
+        #suggestions li[aria-selected="true"] .count {
+            color: inherit;
+        }
+    };
+    html! {
+        div #search .wide .(style) {
+            span #pills {}
+            input #f-title type="text" enterkeyhint="search" autocomplete="off"
+                role="combobox" aria-autocomplete="list" aria-expanded="false"
+                aria-controls="suggestions"
+                placeholder="Search titles, by:clipper, in:category" aria-label="Search"
+                title="All the words (3 letters or more) must be in the title. \"a phrase\" must be in it as it is; -word and -\"a phrase\" must not be in it. The case and the accents do not matter. by: adds a clipper, in: adds a category; a clip must have one of the clippers and one of the categories.";
+            ul #suggestions role="listbox" aria-label="Suggestions" hidden {}
         }
     }
 }
@@ -427,83 +730,202 @@ fn pager() -> Markup {
             color: var(--muted);
             pointer-events: none;
         }
+        // the links on one line: without the first and the last page
+        @media (max-width: 575.98px) {
+            li:first-child, li:last-child {
+                display: none;
+            }
+            li:nth-child(2) a {
+                margin-left: 0;
+                border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+            }
+            li:nth-last-child(2) a {
+                border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+            }
+        }
     };
     html! {
         nav.pager .(style) aria-label="Clip page navigation" hidden { ul {} }
     }
 }
 
-/// The template of a table row, which the client copies for each clip.
-fn row_template() -> Markup {
-    let clip = css! {
-        .head {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 0.5rem;
-            margin-bottom: 0.5rem;
-        }
-        // like `btn-check` and `btn-outline-primary btn-sm` of Bootstrap
-        .embed {
-            position: relative;
-            padding: 0.25rem 0.5rem;
-            border: 1px solid var(--primary);
-            border-radius: var(--radius-sm);
-            color: var(--primary);
-            font-size: 0.875rem;
-            cursor: pointer;
-            user-select: none;
+/// The template of a clip card, which the client copies for each clip:
+/// the thumbnail at the left (it opens the player, see `player_dialog`),
+/// the title and the details at the right; on narrow screens the
+/// thumbnail is on top.
+fn card_template() -> Markup {
+    let card = css! {
+        display: flex;
+        gap: 1rem;
+        padding: 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--card);
 
-            &:hover, &:has(:checked) {
-                background: var(--primary);
-                color: var(--on-primary);
-            }
-            &:has(:focus-visible) {
-                box-shadow: 0 0 0 0.25rem var(--focus-ring);
-            }
-            > input {
-                position: absolute;
-                opacity: 0;
-                pointer-events: none;
-            }
+        .thumb {
+            position: relative;
+            flex: 0 0 240px;
+            aspect-ratio: 16 / 9;
+            overflow: hidden;
+            border-radius: var(--radius-sm);
+            background: var(--secondary-bg);
         }
-        img, iframe {
+        .thumb img {
             display: block;
-            max-width: 100%;
-            border: 0;
-        }
-        img {
-            height: 180px;
-            width: 320px;
+            width: 100%;
+            height: 100%;
             object-fit: cover;
         }
-        iframe {
-            aspect-ratio: 16 / 9;
-            width: 544px;
+        .thumb::after {
+            content: "▶";
+            position: absolute;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgb(0 0 0 / 35%);
+            color: #fff;
+            font-size: 2rem;
+            opacity: 0;
+            transition: opacity 0.15s;
+        }
+        .thumb:hover::after, .thumb:focus-visible::after {
+            opacity: 1;
+        }
+        .duration {
+            position: absolute;
+            right: 0.25rem;
+            bottom: 0.25rem;
+            z-index: 1;
+            padding: 0 0.25rem;
+            border-radius: var(--radius-sm);
+            background: rgb(0 0 0 / 75%);
+            color: #fff;
+            font-size: 0.75rem;
+            font-variant-numeric: tabular-nums;
+        }
+        .body {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+            min-width: 0;
+        }
+        .title {
+            color: var(--emphasis);
+            font-size: 1.125rem;
+            font-weight: 500;
+            text-decoration: none;
+            overflow-wrap: anywhere;
+        }
+        .title:hover {
+            text-decoration: underline;
+        }
+        .metas {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+        .meta {
+            color: var(--muted);
+            font-size: 0.875rem;
+        }
+        .views, .date {
+            font-variant-numeric: tabular-nums;
+        }
+        @media (max-width: 575.98px) {
+            flex-direction: column;
+            gap: 0.5rem;
+
+            .thumb {
+                flex-basis: auto;
+            }
+            .title {
+                text-align: center;
+            }
+            // the two lines of details: on one line at the two sides when
+            // they fit ("by" at the right), else each line at the right,
+            // the views first. From the right, the lines stacked from the
+            // bottom, "by" first: a line with one part has it at the right.
+            .metas {
+                flex-flow: row-reverse wrap-reverse;
+                justify-content: space-between;
+                gap: 0.25rem 1rem;
+            }
+            .metas > :last-child {
+                order: -1;
+            }
+            .meta {
+                text-align: right;
+            }
         }
     };
-    let number = css! {
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
-    };
     html! {
-        template #row {
-            tr {
-                td .(clip) {
-                    div.head {
-                        label.embed { input type="checkbox" autocomplete="off"; "Embed" }
-                        a.title target="_blank" rel="noopener noreferrer" {}
-                    }
-                    a.thumb target="_blank" rel="noopener noreferrer" {
-                        img loading="lazy" alt="";
+        template #card {
+            article .(card) {
+                a.thumb target="_blank" rel="noopener noreferrer" {
+                    img loading="lazy" alt="";
+                    span.duration {}
+                }
+                div.body {
+                    a.title target="_blank" rel="noopener noreferrer" {}
+                    div.metas {
+                        div.meta { span.views {} " · " a.category href="#" {} }
+                        div.meta { "by " a.clipper href="#" {} " · " time.date {} }
                     }
                 }
-                td.duration .(number) {}
-                td.views .(number) {}
-                td { a.category href="#" {} }
-                td { a.clipper href="#" {} }
-                td.date .(number) {}
             }
+        }
+    }
+}
+
+/// The dialog with the Twitch player of a clip.
+fn player_dialog() -> Markup {
+    let style = css! {
+        width: min(1280px, calc(100vw - 2rem), calc((100dvh - 7rem) * 16 / 9));
+        max-width: none;
+        padding: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--bg);
+        color: var(--text);
+
+        &::backdrop {
+            background: var(--overlay);
+        }
+        .head {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+            margin-bottom: 0.5rem;
+        }
+        .head a {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            color: var(--emphasis);
+            font-size: 1.125rem;
+            font-weight: 500;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        #player-frame {
+            aspect-ratio: 16 / 9;
+            background: #000;
+        }
+        iframe {
+            display: block;
+            width: 100%;
+            height: 100%;
+            border: 0;
+        }
+    };
+    html! {
+        dialog #player .(style) closedby="any" {
+            div.head {
+                a #player-title target="_blank" rel="noopener noreferrer" title="Open on Twitch" {}
+                button.close #player-close type="button" aria-label="Close" { "×" }
+            }
+            div #player-frame {}
         }
     }
 }

@@ -9,8 +9,8 @@ test("the filters go through the f parameter", () => {
   const f = {
     ...lib.defaultFilters(),
     title: "funny ~ moment & stuff",
-    category: "509658",
-    clipper: "12345",
+    categories: ["509658", ""],
+    clippers: ["12345", "678"],
     from: "2024-05-01T00:00",
     to: "2024-05-06T13:45",
     dmin: "10",
@@ -22,7 +22,10 @@ test("the filters go through the f parameter", () => {
     page: 3,
   };
   const encoded = lib.encodeFilters(f);
-  assert.equal(encoded, "d10-v-1000g509658c12345a20240501b202405061345sVp3~funny ~ moment & stuff");
+  assert.equal(
+    encoded,
+    "d10-v-1000g509658,_c12345,678a20240501b202405061345sVp3~funny ~ moment & stuff",
+  );
   assert.deepEqual(lib.decodeFilters(encoded), f);
   // and through the URL
   const url = new URL("http://x/forsen");
@@ -37,9 +40,17 @@ test("the default filters are an empty f parameter", () => {
 });
 
 test("clips without a category have their own filter", () => {
-  const f = { ...lib.defaultFilters(), category: "" };
+  const f = { ...lib.defaultFilters(), categories: [""] };
   assert.equal(lib.encodeFilters(f), "g_");
   assert.deepEqual(lib.decodeFilters("g_"), f);
+});
+
+test("the lists of ids in the f parameter", () => {
+  assert.deepEqual(lib.decodeFilters("c5,5,7").clippers, ["5", "7"]);
+  assert.deepEqual(lib.decodeFilters("c_,9").clippers, ["9"]);
+  // a list without its end stops the decoding there
+  const f = lib.decodeFilters("g1,sV");
+  assert.deepEqual([f.categories, f.sort], [["1"], null]);
 });
 
 test("decoding stops at a bad part", () => {
@@ -73,9 +84,11 @@ test("the filters select clips", () => {
   assert.deepEqual(ids({}), ["a", "b", "c", "d"]);
   assert.deepEqual(ids({ title: "funny" }), ["a"]);
   assert.deepEqual(ids({ vmin: "10", vmax: "100" }), ["c", "d"]);
-  assert.deepEqual(ids({ category: "2" }), ["b"]);
-  assert.deepEqual(ids({ category: "" }), ["d"]);
-  assert.deepEqual(ids({ clipper: "8" }), ["c"]);
+  assert.deepEqual(ids({ categories: ["2"] }), ["b"]);
+  assert.deepEqual(ids({ categories: [""] }), ["d"]);
+  assert.deepEqual(ids({ categories: ["2", ""] }), ["b", "d"]);
+  assert.deepEqual(ids({ clippers: ["8"] }), ["c"]);
+  assert.deepEqual(ids({ clippers: ["8", "7"], categories: ["2"] }), ["b"]);
   assert.deepEqual(ids({ dmax: "10" }), ["c"]);
 });
 
@@ -103,6 +116,53 @@ test("the search terms", () => {
   });
   // a quote without its end goes to the end
   assert.deepEqual(lib.parseQuery('win "big pl'), { include: ["win", "big pl"], exclude: [] });
+  // short words and the by:/in: tokens are no terms; a short phrase is
+  assert.deepEqual(lib.parseQuery('fu -ab by:xqc in:just "gg" -"x"'), {
+    include: ["gg"],
+    exclude: ["x"],
+  });
+});
+
+test("the by: and in: token at the caret", () => {
+  const at = (text, caret = text.length) => lib.activeToken(text, caret);
+  assert.deepEqual(at("funny by:xq"), { kind: "by", query: "xq", start: 6, end: 11 });
+  assert.deepEqual(at("By:"), { kind: "by", query: "", start: 0, end: 3 });
+  // the rest of the word after the caret
+  assert.deepEqual(at("by:xqc funny", 5), { kind: "by", query: "xqc", start: 0, end: 6 });
+  // a category with spaces, a login without
+  assert.deepEqual(at("in:just ch"), { kind: "in", query: "just ch", start: 0, end: 10 });
+  assert.equal(at("by:xqc funny"), null);
+  assert.equal(at("standby:x"), null);
+  assert.equal(at("funny"), null);
+});
+
+test("the suggestions of a token", () => {
+  const entry = (id, name, count) => ({ id, key: lib.normalize(name), count });
+  const entries = [
+    entry("1", "Just Chatting", 900),
+    entry("2", "Grand Theft Auto V", 500),
+    entry("3", "Chess", 100),
+    entry("4", "Pokémon", 50),
+  ];
+  const ids = (query, taken) => lib.suggest(entries, query, taken).map((e) => e.id);
+  // the names that start with it first
+  assert.deepEqual(ids("ch"), ["3", "1"]);
+  assert.deepEqual(ids("POKE"), ["4"]);
+  assert.deepEqual(ids(""), ["1", "2", "3", "4"]);
+  assert.deepEqual(ids("ch", new Set(["3"])), ["1"]);
+  assert.deepEqual(lib.suggest(entries, "", new Set(), 2).length, 2);
+});
+
+test("the filters with an effect", () => {
+  assert.equal(lib.hasFilters({ ...lib.defaultFilters(), sort: "v", page: 3 }), false);
+  assert.equal(lib.hasFilters({ ...lib.defaultFilters(), clippers: ["1"] }), true);
+  assert.equal(lib.hasFilters({ ...lib.defaultFilters(), dmin: "5" }), true);
+});
+
+test("the durations", () => {
+  assert.equal(lib.formatDuration(30.2), "0:30");
+  assert.equal(lib.formatDuration(59.6), "1:00");
+  assert.equal(lib.formatDuration(5), "0:05");
 });
 
 test("the title search", () => {
@@ -174,11 +234,18 @@ test("a click on a sort header", () => {
 test("the page numbers", () => {
   assert.deepEqual(lib.pageNums(1, 1), []);
   assert.deepEqual(lib.pageNums(1, 3), [1, 2, 3]);
-  assert.deepEqual(lib.pageNums(1, 20), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-  assert.deepEqual(lib.pageNums(10, 20), [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
-  assert.deepEqual(lib.pageNums(20, 20), [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
-  assert.equal(lib.lastPage(0), 1);
-  assert.equal(lib.lastPage(101), 2);
+  assert.deepEqual(lib.pageNums(7, 50), [5, 6, 7, 8, 9]);
+  assert.deepEqual(lib.pageNums(1, 50), [1, 2, 3, 4, 5]);
+  assert.deepEqual(lib.pageNums(50, 50), [46, 47, 48, 49, 50]);
+  assert.deepEqual(lib.pageNums(10, 20, 10), [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+  assert.equal(lib.lastPage(0, 10), 1);
+  assert.equal(lib.lastPage(101, 100), 2);
+  assert.equal(lib.lastPage(101, 10), 11);
+  // the first clip of the page stays on the page
+  assert.equal(lib.pageAfterResize(3, 10, 25), 1);
+  assert.equal(lib.pageAfterResize(6, 10, 25), 3);
+  assert.equal(lib.pageAfterResize(3, 50, 10), 11);
+  assert.equal(lib.pageAfterResize(1, 100, 10), 1);
 });
 
 test("intervals merge", () => {

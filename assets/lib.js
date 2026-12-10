@@ -2,8 +2,8 @@
 // the URL, the sort, the pages, and the time ranges of the cache. No DOM, so
 // that node can test them (tests/lib.test.mjs).
 
-/** The clips on one page of the table. */
-export const PAGE_SIZE = 100;
+/** The choices of the number of clips on one page; the first is the default. */
+export const PAGE_SIZES = [10, 25, 50, 100];
 
 /** The sort keys of the `f` parameter (see encodeFilters). */
 export const SORT_KEYS = {
@@ -21,15 +21,16 @@ export const DESC_FIRST = new Set(["d", "v", "a"]);
 /**
  * The filters with no effect. The numbers and the dates are the strings of
  * their inputs (a date is the value of a datetime-local input, in local
- * time). `category` is a game id ("" for clips without a category) or null
- * for any; `clipper` is a user id or null. `sort` is a key of SORT_KEYS or
- * null (the default sort: newest first, see effectiveSort).
+ * time). `categories` are game ids ("" for clips without a category) and
+ * `clippers` are user ids: a clip must have one of them (empty: any).
+ * `sort` is a key of SORT_KEYS or null (the default sort: newest first,
+ * see effectiveSort).
  */
 export function defaultFilters() {
   return {
     title: "",
-    category: null,
-    clipper: null,
+    categories: [],
+    clippers: [],
     from: "",
     to: "",
     dmin: "",
@@ -62,8 +63,8 @@ function compactToDate(compact) {
  *
  * - `d10-30` duration from 10 to 30 s (`d10-`, `d-30` for one side)
  * - `v1000-` views (like the duration)
- * - `g509658` category (game id; `g_` for clips without a category)
- * - `c12345` clipper (user id)
+ * - `g509658,21779` categories (game ids; `_` for clips without a category)
+ * - `c12345,678` clippers (user ids)
  * - `a20240501`, `b202405061345` from and to (local time, minutes optional)
  * - `sv` sort key (SORT_KEYS), uppercase for descending (`sV`)
  * - `p3` page
@@ -75,8 +76,8 @@ export function encodeFilters(f) {
   let out = "";
   if (f.dmin !== "" || f.dmax !== "") out += `d${f.dmin}-${f.dmax}`;
   if (f.vmin !== "" || f.vmax !== "") out += `v${f.vmin}-${f.vmax}`;
-  if (f.category !== null) out += `g${f.category === "" ? "_" : f.category}`;
-  if (f.clipper !== null) out += `c${f.clipper}`;
+  if (f.categories.length) out += `g${f.categories.map((id) => id || "_").join(",")}`;
+  if (f.clippers.length) out += `c${f.clippers.join(",")}`;
   const from = dateToCompact(f.from);
   if (from) out += `a${from}`;
   const to = dateToCompact(f.to);
@@ -88,7 +89,7 @@ export function encodeFilters(f) {
 }
 
 const TOKEN =
-  /^(?:([dv])(\d*)-(\d*)|([gc])(\d+|_)|([ab])(\d{12}|\d{8})|s([a-zA-Z])|p(\d+)|~([^]*))/;
+  /^(?:([dv])(\d*)-(\d*)|([gc])((?:\d+|_)(?:,(?:\d+|_))*)|([ab])(\d{12}|\d{8})|s([a-zA-Z])|p(\d+)|~([^]*))/;
 
 /** The filters of an `f` URL parameter; it stops at the first bad part. */
 export function decodeFilters(value) {
@@ -103,9 +104,9 @@ export function decodeFilters(value) {
       f[`${range}min`] = min;
       f[`${range}max`] = max;
     } else if (id === "g") {
-      f.category = idValue === "_" ? "" : idValue;
-    } else if (id === "c" && idValue !== "_") {
-      f.clipper = idValue;
+      f.categories = [...new Set(idValue.split(",").map((v) => (v === "_" ? "" : v)))];
+    } else if (id === "c") {
+      f.clippers = [...new Set(idValue.split(",").filter((v) => v !== "_"))];
     } else if (date) {
       f[date === "a" ? "from" : "to"] = compactToDate(dateValue);
     } else if (sort) {
@@ -168,6 +169,10 @@ export function sortKey(text) {
  * The terms of a title search: words and `"phrases"` that the title must
  * have, and `-words` and `-"phrases"` that it must not have. A quote
  * without its end goes to the end of the text. Normalized (see normalize).
+ * A word that starts with "by:" or "in:" is not a term: it is a clipper or
+ * a category that the user is typing (see activeToken). A word shorter
+ * than MIN_WORD is not a term either, so that the first letters of a word
+ * do not filter (a phrase in quotes is always a term).
  */
 export function parseQuery(text) {
   const include = [];
@@ -177,9 +182,71 @@ export function parseQuery(text) {
     const term = (phrase ?? word).trim();
     // also a lone "-", which is no term
     if (!term || (!minus && term === "-")) continue;
+    if (word !== undefined && (TOKEN_KINDS.test(word) || [...term].length < MIN_WORD)) continue;
     (minus ? exclude : include).push(term);
   }
   return { include, exclude };
+}
+
+const TOKEN_KINDS = /^(?:by|in):/;
+
+/** The shortest word of the search that filters (see parseQuery). */
+export const MIN_WORD = 3;
+
+/**
+ * The "by:" (clipper) or "in:" (category) token of the search text at the
+ * caret, or null: {kind: "by" | "in", query, start, end}. `query` is the
+ * text after the colon, `start` and `end` are the bounds of the token in
+ * the text (to the end of the word at the caret). A category name can
+ * have spaces, a login not.
+ */
+export function activeToken(text, caret) {
+  const before = text.slice(0, caret);
+  const marker = /(?:^|\s)(by|in):/gi;
+  let found = null;
+  for (const m of before.matchAll(marker)) found = m;
+  if (!found) return null;
+  const kind = found[1].toLowerCase();
+  const start = found.index + found[0].length - kind.length - 1;
+  const end = caret + /^\S*/.exec(text.slice(caret))[0].length;
+  const query = text.slice(start + kind.length + 1, end);
+  if (kind === "by" && /\s/.test(query)) return null;
+  return { kind, query, start, end };
+}
+
+/**
+ * Up to `limit` entries for a token query (see activeToken): first the
+ * entries whose name starts with the query, then the ones that have it.
+ * `entries` are {id, key, count}, sorted by count, most first; `key` is
+ * the normalized name. The ids in `taken` are not in the result.
+ */
+export function suggest(entries, query, taken = new Set(), limit = 8) {
+  const q = normalize(query).trim();
+  const starts = [];
+  const contains = [];
+  for (const entry of entries) {
+    if (taken.has(entry.id)) continue;
+    const at = entry.key.indexOf(q);
+    if (at === 0) {
+      starts.push(entry);
+      if (starts.length === limit) break;
+    } else if (at > 0 && contains.length < limit) {
+      contains.push(entry);
+    }
+  }
+  return [...starts, ...contains].slice(0, limit);
+}
+
+/** Whether filters other than the sort and the page have an effect. */
+export function hasFilters(f) {
+  const { sort, desc, page, ...rest } = defaultFilters();
+  return Object.keys(rest).some((key) => JSON.stringify(f[key]) !== JSON.stringify(rest[key]));
+}
+
+/** The duration of a clip as m:ss. */
+export function formatDuration(seconds) {
+  const s = Math.round(seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 /** Whether a normalized title matches the terms of parseQuery. */
@@ -197,10 +264,12 @@ export function applyFilters(clips, f) {
   const vmax = number(f.vmax);
   const query = parseQuery(f.title);
   const search = query.include.length > 0 || query.exclude.length > 0;
+  const categories = new Set(f.categories);
+  const clippers = new Set(f.clippers);
   return clips.filter(
     (c) =>
-      (f.category === null || c.game === f.category) &&
-      (f.clipper === null || c.creator_id === f.clipper) &&
+      (categories.size === 0 || categories.has(c.game)) &&
+      (clippers.size === 0 || clippers.has(c.creator_id)) &&
       (from === null || c.created >= from) &&
       (to === null || c.created <= to) &&
       (dmin === null || c.duration >= dmin) &&
@@ -262,19 +331,21 @@ export function sortClips(clips, f, games) {
 }
 
 /** The number of the last page for this many clips (at least 1). */
-export function lastPage(count) {
-  return Math.max(1, Math.ceil(count / PAGE_SIZE));
+export function lastPage(count, size) {
+  return Math.max(1, Math.ceil(count / size));
 }
 
-/** The page numbers that the pager shows: up to 10 around the current page. */
-export function pageNums(current, last) {
+/** The page with the first clip of `page` after a change of the page size. */
+export function pageAfterResize(page, oldSize, newSize) {
+  return Math.floor(((page - 1) * oldSize) / newSize) + 1;
+}
+
+/** The page numbers that the pager shows: up to `count` around the current page. */
+export function pageNums(current, last, count = 5) {
   if (last <= 1) return [];
-  let page = current < 5 ? 1 : current > last - 5 ? last - 9 : current - 5;
-  if (page < 1) page = 1;
+  const first = Math.min(Math.max(1, current - Math.floor(count / 2)), Math.max(1, last - count + 1));
   const pages = [];
-  while ((page < current + 5 || pages.length < 10) && page <= last) {
-    pages.push(page++);
-  }
+  for (let page = first; page <= last && pages.length < count; page++) pages.push(page);
   return pages;
 }
 
