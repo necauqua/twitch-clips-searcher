@@ -1,0 +1,586 @@
+// The client: it keeps the clips of each streamer in IndexedDB, fetches the
+// clips that the cache does not have from /api/clips (a stream of events,
+// one JSON object on each line), and renders the table.
+//
+// IndexedDB ("clipsearch"):
+// - streamers: {id, login, display_name, created, coverage, fetched}, where
+//   coverage is the sorted list of [start, end] (Unix seconds) of which the
+//   cache has all the clips (see lib.addInterval).
+// - clips: the clips of /api/clips, with their `broadcaster` id.
+// - games: the names of the games (categories), by id.
+
+import * as lib from "lib";
+
+/** The most clips of one fetch; "Load older clips" gets more. */
+const LIMIT = 10_000;
+
+/** The time between two renders while clips come. */
+const RENDER_INTERVAL = 250;
+
+const $ = (id) => document.getElementById(id);
+const login = document.body.dataset.login || null;
+
+const state = {
+  /** The record of the streamer of the page, when the cache has one. */
+  streamer: null,
+  /** The clips of the streamer, by id. */
+  clips: new Map(),
+  /** The names of the games, by id. */
+  games: new Map(),
+  filters: lib.decodeFilters(new URLSearchParams(location.search).get("f")),
+  /** The ids of the clips with an open embed. */
+  embedded: new Set(),
+  /** The AbortController of the running fetch. */
+  fetching: null,
+};
+
+// --- IndexedDB
+
+const request = (r) =>
+  new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+
+const complete = (tx) =>
+  new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+
+const db = await new Promise((resolve, reject) => {
+  const open = indexedDB.open("clipsearch", 1);
+  open.onupgradeneeded = () => {
+    const db = open.result;
+    db.createObjectStore("streamers", { keyPath: "id" }).createIndex("login", "login");
+    db.createObjectStore("clips", { keyPath: "id" }).createIndex("broadcaster", "broadcaster");
+    db.createObjectStore("games");
+  };
+  open.onsuccess = () => resolve(open.result);
+  open.onerror = () => reject(open.error);
+});
+
+const store = (name, mode = "readonly") => db.transaction(name, mode).objectStore(name);
+
+async function put(name, values, keys) {
+  const tx = db.transaction(name, "readwrite");
+  const s = tx.objectStore(name);
+  values.forEach((v, i) => s.put(v, keys?.[i]));
+  await complete(tx);
+}
+
+async function remove(name, keys) {
+  const tx = db.transaction(name, "readwrite");
+  const s = tx.objectStore(name);
+  for (const key of keys) s.delete(key);
+  await complete(tx);
+}
+
+/** The cached streamer with this login (the newest, when a login moved). */
+async function findStreamer(login) {
+  const found = await request(store("streamers").index("login").getAll(login));
+  return found.sort((a, b) => b.fetched - a.fetched)[0] ?? null;
+}
+
+async function cachedClips(broadcaster) {
+  const clips = await request(store("clips").index("broadcaster").getAll(broadcaster));
+  return new Map(clips.map((c) => [c.id, c]));
+}
+
+async function loadGames() {
+  const s = store("games");
+  const [keys, names] = await Promise.all([request(s.getAllKeys()), request(s.getAll())]);
+  state.games = new Map(keys.map((k, i) => [k, names[i]]));
+}
+
+// --- Fetch
+
+/**
+ * Fetches the clips of the ranges (newest first) into the cache, until
+ * `limit` new clips (Infinity: all). The server stops at its own limit
+ * too; then this sends the rest again.
+ */
+async function run(ranges, limit) {
+  state.fetching?.abort();
+  const controller = new AbortController();
+  state.fetching = controller;
+  navigator.storage?.persist?.();
+  const progress = { seen: new Set(), covered: [], oldest: null };
+  setBusy(true);
+  showError(null);
+  try {
+    let todo = ranges;
+    while (todo.length > 0) {
+      const left = limit - progress.seen.size;
+      const done = await stream(todo, left, progress, controller.signal);
+      if (!done.limited || done.count >= left) break;
+      todo = ranges.flatMap(([s, e]) => lib.gaps(progress.covered, s, e));
+    }
+    const count = progress.seen.size;
+    setStatus(count ? `Fetched ${count.toLocaleString()} clips.` : "No new clips.");
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      setStatus(null);
+      showError(e.message);
+    }
+  } finally {
+    if (state.fetching === controller) {
+      state.fetching = null;
+      setBusy(false);
+    }
+    render();
+  }
+}
+
+async function stream(ranges, limit, progress, signal) {
+  const params = new URLSearchParams();
+  params.set("ranges", ranges.map(([s, e]) => `${s}-${e}`).join(","));
+  if (Number.isFinite(limit)) params.set("limit", limit);
+  const response = await fetch(`/api/clips/${encodeURIComponent(login)}?${params}`, { signal });
+  if (!response.ok) {
+    let message = `${response.status} ${response.statusText}`;
+    try {
+      message = (await response.json()).error ?? message;
+    } catch {}
+    throw new Error(message);
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("The connection closed before the end of the clips");
+    buffer += value;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!line) continue;
+      const result = await handle(JSON.parse(line), progress);
+      if (result) return result;
+    }
+  }
+}
+
+/** Handles an event of the stream; gives the `done` event at the end. */
+async function handle(event, progress) {
+  if (event.user) {
+    const user = event.user;
+    let record = state.streamer?.id === user.id ? state.streamer : await request(store("streamers").get(user.id));
+    record ??= { id: user.id, coverage: [] };
+    Object.assign(record, {
+      login: user.login,
+      display_name: user.display_name,
+      created: Math.floor(Date.parse(user.created_at) / 1000),
+      fetched: Date.now(),
+    });
+    if (state.streamer?.id !== record.id) {
+      state.streamer = record;
+      state.clips = await cachedClips(record.id);
+    }
+    await put("streamers", [record]);
+    render();
+  } else if (event.games) {
+    const ids = Object.keys(event.games);
+    const names = Object.values(event.games);
+    ids.forEach((id, i) => state.games.set(id, names[i]));
+    await put("games", names, ids);
+  } else if (event.clips) {
+    const broadcaster = state.streamer.id;
+    for (const clip of event.clips) {
+      clip.broadcaster = broadcaster;
+      state.clips.set(clip.id, clip);
+      progress.seen.add(clip.id);
+    }
+    await put("clips", event.clips);
+    showProgress(progress);
+    scheduleRender();
+  } else if (event.covered) {
+    const [start, end] = event.covered;
+    // the clips of the window that did not come again are deleted
+    const stale = [];
+    for (const clip of state.clips.values()) {
+      if (clip.created >= start && clip.created <= end && !progress.seen.has(clip.id)) {
+        stale.push(clip.id);
+      }
+    }
+    stale.forEach((id) => state.clips.delete(id));
+    await remove("clips", stale);
+    progress.covered = lib.addInterval(progress.covered, event.covered);
+    progress.oldest = Math.min(progress.oldest ?? start, start);
+    state.streamer.coverage = lib.addInterval(state.streamer.coverage, event.covered);
+    state.streamer.fetched = Date.now();
+    await put("streamers", [state.streamer]);
+    showProgress(progress);
+    if (stale.length) scheduleRender();
+  } else if (event.done) {
+    return event.done;
+  } else if (event.error) {
+    throw new Error(event.error);
+  }
+  return null;
+}
+
+const now = () => Math.floor(Date.now() / 1000);
+
+function update() {
+  const coverage = state.streamer?.coverage ?? [];
+  run(lib.updateRanges(coverage, now()), LIMIT);
+}
+
+function loadOlder() {
+  run(lib.olderRanges(state.streamer.coverage, now()), LIMIT);
+}
+
+/** Fetches all the cached time again: new view counts, no deleted clips. */
+function refresh() {
+  const coverage = state.streamer.coverage;
+  if (coverage.length === 0) return update();
+  run([[coverage[0][0], now()]], Infinity);
+}
+
+// --- Status
+
+function setBusy(busy) {
+  $("spinner").hidden = !busy;
+  $("status").hidden = false;
+  for (const id of ["fetch-button", "load-older", "refresh"]) $(id).disabled = busy;
+  if (busy) setStatus("Fetching clips…");
+}
+
+function setStatus(text) {
+  $("status").hidden = text === null;
+  $("status-text").textContent = text ?? "";
+}
+
+function showProgress(progress) {
+  let text = `Fetching clips… ${progress.seen.size.toLocaleString()} clips`;
+  if (progress.oldest !== null) text += `, back to ${formatDate(progress.oldest)}`;
+  setStatus(text);
+}
+
+function showError(message) {
+  $("error").hidden = message === null;
+  $("error").textContent = message ?? "";
+}
+
+const formatDate = (unix) => new Date(unix * 1000).toLocaleDateString();
+
+// --- Render
+
+let renderTimer = null;
+
+function scheduleRender() {
+  renderTimer ??= setTimeout(() => {
+    renderTimer = null;
+    render();
+  }, RENDER_INTERVAL);
+}
+
+/** The names of the options of a select, to see when they changed. */
+const optionKeys = new WeakMap();
+
+function setOptions(select, any, entries, value) {
+  const key = entries.map(([id, name]) => `${id}\0${name}`).join("\0");
+  if (optionKeys.get(select) !== key) {
+    optionKeys.set(select, key);
+    const options = [new Option(any, "")];
+    for (const [id, name] of entries) {
+      // "" is "any", so a clip without a category has "_"
+      options.push(new Option(name || "(none)", id === "" ? "_" : id));
+    }
+    select.replaceChildren(...options);
+  }
+  select.value = value === null ? "" : value === "" ? "_" : value;
+}
+
+function render() {
+  const streamer = state.streamer;
+  $("clips").hidden = !streamer;
+  if (!streamer) return;
+  const f = state.filters;
+  const clips = [...state.clips.values()];
+
+  $("total").textContent = clips.length.toLocaleString();
+  const link = $("streamer-link");
+  link.textContent = streamer.display_name;
+  link.href = `https://www.twitch.tv/${encodeURIComponent(streamer.login)}`;
+  const coverage = streamer.coverage;
+  $("coverage").textContent = coverage.length ? `, from ${formatDate(coverage[0][0])}` : "";
+  const first = Math.max(streamer.created, 1_462_060_800);
+  $("load-older").hidden = coverage.length === 0 || coverage[0][0] <= first;
+
+  const categories = new Map();
+  const clippers = new Map();
+  for (const c of clips) {
+    categories.set(c.game, state.games.get(c.game) ?? "");
+    clippers.set(c.creator_id, c.creator_name);
+  }
+  const byName = (a, b) => a[1].localeCompare(b[1]);
+  setOptions($("f-category"), "Any Category", [...categories].sort(byName), f.category);
+  setOptions($("f-clipper"), "Any Clipper", [...clippers].sort(byName), f.clipper);
+
+  const filtered = lib.sortClips(lib.applyFilters(clips, f), f.sort, f.desc, state.games);
+  $("shown").textContent = filtered.length.toLocaleString();
+  const last = lib.lastPage(filtered.length);
+  const page = Math.min(f.page, last);
+  const start = (page - 1) * lib.PAGE_SIZE;
+  $("rows").replaceChildren(...filtered.slice(start, start + lib.PAGE_SIZE).map(row));
+
+  for (const pager of document.querySelectorAll(".pager")) renderPager(pager, page, last);
+  for (const a of document.querySelectorAll("[data-sort]")) {
+    const mark = a.nextElementSibling;
+    mark.textContent = a.dataset.sort === f.sort ? (f.desc ? " ▼" : " ▲") : "";
+  }
+}
+
+const template = $("row").content.firstElementChild;
+
+function embed(clip) {
+  const iframe = document.createElement("iframe");
+  const params = new URLSearchParams({ clip: clip.id, parent: location.hostname });
+  iframe.src = `https://clips.twitch.tv/embed?${params}`;
+  iframe.allowFullscreen = true;
+  return iframe;
+}
+
+function thumbnail(clip, url) {
+  const a = document.createElement("a");
+  a.className = "thumb";
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.href = url;
+  const img = document.createElement("img");
+  img.loading = "lazy";
+  img.alt = "";
+  img.src = clip.thumbnail;
+  a.append(img);
+  return a;
+}
+
+function row(clip) {
+  const tr = template.cloneNode(true);
+  const url = `https://clips.twitch.tv/${encodeURIComponent(clip.id)}`;
+  const title = tr.querySelector(".title");
+  title.href = url;
+  title.textContent = clip.title;
+  const media = tr.querySelector(".thumb");
+  media.replaceWith(state.embedded.has(clip.id) ? embed(clip) : thumbnail(clip, url));
+  const toggle = tr.querySelector(".embed input");
+  toggle.checked = state.embedded.has(clip.id);
+  toggle.addEventListener("change", () => {
+    const cell = toggle.closest("td");
+    const current = cell.lastElementChild;
+    if (toggle.checked) {
+      state.embedded.add(clip.id);
+      current.replaceWith(embed(clip));
+    } else {
+      state.embedded.delete(clip.id);
+      current.replaceWith(thumbnail(clip, url));
+    }
+  });
+  tr.querySelector(".duration").textContent = `${clip.duration}s`;
+  tr.querySelector(".views").textContent = clip.views.toLocaleString();
+  const category = tr.querySelector(".category");
+  category.textContent = state.games.get(clip.game) ?? "";
+  category.addEventListener("click", (e) => {
+    e.preventDefault();
+    setFilters({ category: clip.game });
+  });
+  const clipper = tr.querySelector(".clipper");
+  clipper.textContent = clip.creator_name;
+  clipper.addEventListener("click", (e) => {
+    e.preventDefault();
+    setFilters({ clipper: clip.creator_id });
+  });
+  tr.querySelector(".date").textContent = new Date(clip.created * 1000).toLocaleString();
+  return tr;
+}
+
+function renderPager(pager, page, last) {
+  const nums = lib.pageNums(page, last);
+  pager.hidden = nums.length === 0;
+  const link = (text, target, { label, active = false, disabled = false } = {}) => {
+    const li = document.createElement("li");
+    const a = document.createElement("a");
+    a.href = "#";
+    a.textContent = text;
+    if (label) a.setAttribute("aria-label", label);
+    a.classList.toggle("active", active);
+    a.classList.toggle("disabled", disabled);
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      setFilters({ page: target }, { keepPage: true });
+      $("clips").scrollIntoView();
+    });
+    li.append(a);
+    return li;
+  };
+  pager.firstElementChild.replaceChildren(
+    link("⟪", 1, { label: "First", disabled: page <= 1 }),
+    link("⟨", page - 1, { label: "Previous", disabled: page <= 1 }),
+    ...nums.map((n) => link(String(n), n, { active: n === page })),
+    link("⟩", page + 1, { label: "Next", disabled: page >= last }),
+    link("⟫", last, { label: "Last", disabled: page >= last }),
+  );
+}
+
+// --- Filters and the URL
+
+const inputs = {
+  title: $("f-title"),
+  from: $("f-from"),
+  to: $("f-to"),
+  dmin: $("f-dmin"),
+  dmax: $("f-dmax"),
+  vmin: $("f-vmin"),
+  vmax: $("f-vmax"),
+};
+
+function filtersToForm() {
+  for (const [key, input] of Object.entries(inputs)) input.value = state.filters[key];
+}
+
+function writeUrl() {
+  const params = new URLSearchParams(location.search);
+  params.delete("f");
+  let search = params.toString();
+  const f = lib.encodeFilters(state.filters);
+  // encodeURIComponent and not URLSearchParams, which encodes the "~"
+  if (f) search += `${search ? "&" : ""}f=${encodeURIComponent(f)}`;
+  history.replaceState(null, "", `${location.pathname}${search ? `?${search}` : ""}${location.hash}`);
+}
+
+/** Changes the filters; each change goes back to page 1 unless `keepPage`. */
+function setFilters(changes, { keepPage = false } = {}) {
+  Object.assign(state.filters, changes);
+  if (!keepPage) state.filters.page = 1;
+  filtersToForm();
+  writeUrl();
+  render();
+}
+
+const selectValue = (select) => (select.value === "" ? null : select.value === "_" ? "" : select.value);
+
+$("filters").addEventListener("input", () => {
+  const changes = { category: selectValue($("f-category")), clipper: selectValue($("f-clipper")) };
+  for (const [key, input] of Object.entries(inputs)) changes[key] = input.value;
+  setFilters(changes);
+});
+
+$("filters").addEventListener("reset", (e) => {
+  e.preventDefault();
+  const { sort, desc } = state.filters;
+  setFilters({ ...lib.defaultFilters(), sort, desc });
+});
+
+$("filters").addEventListener("submit", (e) => e.preventDefault());
+
+for (const a of document.querySelectorAll("[data-sort]")) {
+  a.addEventListener("click", (e) => {
+    e.preventDefault();
+    const key = a.dataset.sort;
+    const f = state.filters;
+    const desc = key === f.sort ? !f.desc : lib.DESC_FIRST.has(key);
+    setFilters({ sort: key, desc }, { keepPage: false });
+  });
+}
+
+// --- Fetch controls
+
+$("fetch-form").addEventListener("submit", (e) => {
+  // the same streamer: fetch the new clips without a new page
+  if (login && $("user").value.trim().toLowerCase() === login) {
+    e.preventDefault();
+    update();
+  }
+});
+
+$("load-older").addEventListener("click", loadOlder);
+$("refresh").addEventListener("click", refresh);
+
+// --- Cache dialog
+
+const dialog = $("cache");
+
+async function renderCache() {
+  const streamers = await request(store("streamers").getAll());
+  const rows = [];
+  let totalClips = 0;
+  let totalBytes = 0;
+  for (const streamer of streamers.sort((a, b) => b.fetched - a.fetched)) {
+    const clips = await request(store("clips").index("broadcaster").getAll(streamer.id));
+    const bytes = clips.reduce((sum, c) => sum + JSON.stringify(c).length, 0);
+    totalClips += clips.length;
+    totalBytes += bytes;
+
+    const tr = document.createElement("tr");
+    const name = document.createElement("a");
+    name.href = `/${encodeURIComponent(streamer.login)}`;
+    name.textContent = streamer.display_name;
+    const coverage = streamer.coverage;
+    const range = coverage.length
+      ? `${formatDate(coverage[0][0])} – ${formatDate(coverage[coverage.length - 1][1])}`
+      : "";
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "danger small";
+    clear.textContent = "Clear";
+    clear.addEventListener("click", () => clearStreamer(streamer.id));
+    const cells = [name, clips.length.toLocaleString(), lib.formatBytes(bytes), range, clear];
+    cells.forEach((content, i) => {
+      const td = document.createElement("td");
+      if (i === 1 || i === 2) td.className = "number";
+      td.append(content);
+      tr.append(td);
+    });
+    rows.push(tr);
+  }
+  $("cache-rows").replaceChildren(...rows);
+  let total = `${totalClips.toLocaleString()} clips of ${streamers.length} streamers, about ${lib.formatBytes(totalBytes)}.`;
+  const estimate = await navigator.storage?.estimate?.();
+  if (estimate?.usage) total += ` The browser storage of this site: ${lib.formatBytes(estimate.usage)}.`;
+  $("cache-total").textContent = total;
+}
+
+function forgetCurrent() {
+  state.fetching?.abort();
+  state.streamer = null;
+  state.clips = new Map();
+  render();
+}
+
+async function clearStreamer(id) {
+  if (state.streamer?.id === id) forgetCurrent();
+  const keys = await request(store("clips").index("broadcaster").getAllKeys(id));
+  await remove("clips", keys);
+  await remove("streamers", [id]);
+  await renderCache();
+}
+
+$("cache-clear-all").addEventListener("click", async () => {
+  if (!confirm("Delete all the cached clips?")) return;
+  forgetCurrent();
+  const tx = db.transaction(["streamers", "clips", "games"], "readwrite");
+  for (const name of ["streamers", "clips", "games"]) tx.objectStore(name).clear();
+  await complete(tx);
+  state.games = new Map();
+  await renderCache();
+});
+
+$("cache-open").hidden = false;
+$("cache-open").addEventListener("click", () => {
+  dialog.showModal();
+  renderCache();
+});
+$("cache-close").addEventListener("click", () => dialog.close());
+
+// --- Start
+
+filtersToForm();
+if (login) {
+  await loadGames();
+  state.streamer = await findStreamer(login);
+  if (state.streamer) state.clips = await cachedClips(state.streamer.id);
+  render();
+  update();
+}

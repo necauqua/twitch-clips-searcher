@@ -1,0 +1,7 @@
+target
+.devenv*
+.direnv
+.env
+local
+.git
+.jj

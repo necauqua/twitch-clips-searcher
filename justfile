@@ -1,0 +1,63 @@
+# the SSH host of the production server (in .env)
+host := env("CLIPSEARCH_DEPLOY_HOST", "")
+url := "https://clips.necauq.ua"
+image := "localhost/clipsearch:latest"
+
+default:
+    @just --list
+
+# Run the server, and open it in the browser when it answers
+dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (
+        while kill -0 $$ 2> /dev/null; do
+            if curl -fsS "http://$CLIPSEARCH_LISTEN_ADDR/health" > /dev/null 2>&1; then
+                xdg-open "http://$CLIPSEARCH_LISTEN_ADDR" > /dev/null 2>&1
+                exit
+            fi
+            sleep 0.5
+        done
+    ) &
+    exec cargo run
+
+# The Rust and the JS tests
+test:
+    cargo test
+    node --test tests/*.test.mjs
+
+# Build the image and run it on the production server
+deploy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "{{host}}" ]]; then
+        echo "set CLIPSEARCH_DEPLOY_HOST (the SSH host, e.g. in .env)" >&2
+        exit 1
+    fi
+    podman build -t "{{image}}" .
+
+    # the root shell of the server is fish, so the scripts go to bash
+    ssh "{{host}}" bash -s <<'EOF'
+    if docker image inspect localhost/clipsearch:latest > /dev/null 2>&1; then
+        docker tag localhost/clipsearch:latest localhost/clipsearch:previous
+    fi
+    EOF
+
+    podman save --format docker-archive "{{image}}" | zstd -T0 \
+        | ssh "{{host}}" 'zstd -d | docker load'
+
+    ssh "{{host}}" bash -s <<'EOF'
+    set -e
+    systemctl restart docker-clipsearch
+    docker image prune -f > /dev/null
+    EOF
+
+    for _ in $(seq 60); do
+        if curl -fsS "{{url}}/health" > /dev/null 2>&1; then
+            echo "{{url}} is up"
+            exit 0
+        fi
+        sleep 1
+    done
+    echo "{{url}} did not answer in 60 s, see: ssh {{host}} journalctl -t clipsearch" >&2
+    exit 1

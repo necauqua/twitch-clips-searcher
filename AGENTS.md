@@ -1,0 +1,73 @@
+# Twitch Clips Searcher
+
+A fork of Grinnz/twitch-clips-searcher (Perl + Vue), written again as a
+Rust MPA (axum, maud, pinkie). The crate, the binary and the image are
+`clipsearch`; the env vars have the prefix `CLIPSEARCH_`. Production is
+https://clips.necauq.ua.
+
+## Layout
+
+- `src/main.rs` - startup: config, logging (text at a terminal, else JSON
+  lines), the server.
+- `src/lib.rs` - `Config`.
+- `src/twitch.rs` - the Helix client (app access token, 401/429/5xx
+  handling, the cache of the game names) and `Clip`, the short form of a
+  clip that the clients get and keep.
+- `src/fetch.rs` - the windowed fetch of the clips as a stream of `Event`s
+  (see below). It uses the `ClipSource` trait, so that the tests use a fake
+  Twitch with the cap of 1000 clips.
+- `src/routes.rs` - `/` (the fetch form, `?user=` redirects to
+  `/{login}`), `/{login}` (the page of a streamer, lowercase),
+  `/api/clips/{login}` (the NDJSON stream), `/health`, the assets.
+- `src/page.rs` - the page (maud) and the CSS (`GLOBAL_CSS` and the
+  `css!` blocks of pinkie). The look copies Bootstrap 5 (the original used
+  it from a CDN), light and dark from the system preference.
+- `src/asset.rs` - the static files at content-addressed paths.
+- `assets/lib.js` - the pure functions of the client: the filters and
+  their compact form in the `f` URL parameter, the sort, the pages, the
+  time intervals of the cache. The page imports it as `lib` (import map).
+- `assets/app.js` - the client: IndexedDB, the fetch, the table, the
+  cache dialog.
+- `tests/lib.test.mjs` - the tests of `lib.js` (`node --test`).
+
+## How the fetch works
+
+- Twitch gives at most about 1000 clips for one query, sorted by views.
+  The server walks back in time from the end of each requested range, one
+  window at a time. A window with 900 or more clips is possibly
+  incomplete: the server fetches it again 8 times smaller (`SPLIT`), down
+  to 60 s. The size of the next window aims at 400 clips.
+- The events: `user` (first), `games` (names of the game ids that come
+  next), `clips`, `covered` (`[start, end]`, all the clips of that window
+  came), and `done` (`{count, limited}`) or `error` at the end.
+- The client asks for `ranges` (Unix seconds) and a `limit`. The server
+  clamps the ranges to the account creation (not before May 2016) and to
+  now, and the limit to `CLIPSEARCH_MAX_CLIPS`. When it stops at its own
+  limit, the client asks again for the rest.
+- IndexedDB `clipsearch`: `streamers` (with `coverage`, the time
+  intervals of which the cache has all the clips), `clips` (index
+  `broadcaster`), `games`. At a `covered` event, the client deletes the
+  cached clips of that window that did not come again (Twitch deleted
+  them), and adds the window to `coverage`.
+- An update fetches the time that `coverage` does not have from its
+  start to now, plus the last hour of the cache again (`UPDATE_OVERLAP`).
+  "Load older clips" fetches all the time that it does not have. Both
+  stop at 10,000 clips. "Refresh" fetches all the time of the cache again
+  (new view counts, no deleted clips).
+
+## Conventions
+
+- Run cargo in the sandbox with `CARGO_TARGET_DIR=target/sandbox` (the
+  toolchain of the sandbox is different from the toolchain of the host).
+- Never write a test that only renders a page and looks for its text or
+  markup. Test behavior: the fetch logic, the routes (status, redirects),
+  and the pure JS.
+- Comments describe the current state, in ASD-STE100 English.
+- Deploy: `just deploy` builds the image with podman, loads it into docker
+  on the SSH host in `CLIPSEARCH_DEPLOY_HOST` (in `.env`; the image before
+  it stays as `localhost/clipsearch:previous`) and restarts the
+  `docker-clipsearch` unit. The config of the server is not in this
+  repository. The stream sends `X-Accel-Buffering: no`, so that a
+  reverse proxy (nginx) does not buffer it.
+- Do not write internal details of the infrastructure (host names, other
+  projects, machine names) into this repository.
