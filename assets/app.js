@@ -122,6 +122,11 @@ async function run(ranges, limit) {
     if (e.name !== "AbortError") {
       setStatus(null);
       showError(e.message);
+    } else if (state.fetching === controller) {
+      // stopped, not replaced by another fetch: the cache keeps the clips
+      // that came, and the next update fetches the rest
+      const count = progress.seen.size;
+      setStatus(`Stopped after ${count.toLocaleString()} clips.`);
     }
   } finally {
     if (state.fetching === controller) {
@@ -242,6 +247,7 @@ function refresh() {
 
 function setBusy(busy) {
   $("spinner").hidden = !busy;
+  $("stop").hidden = !busy;
   $("status").hidden = false;
   for (const id of ["fetch-button", "load-older", "refresh"]) $(id).disabled = busy;
   if (busy) setStatus("Fetching clips…");
@@ -319,7 +325,7 @@ function render() {
   setOptions($("f-category"), "Any Category", [...categories].sort(byName), f.category);
   setOptions($("f-clipper"), "Any Clipper", [...clippers].sort(byName), f.clipper);
 
-  const filtered = lib.sortClips(lib.applyFilters(clips, f), f.sort, f.desc, state.games);
+  const filtered = lib.sortClips(lib.applyFilters(clips, f), f, state.games);
   $("shown").textContent = filtered.length.toLocaleString();
   const last = lib.lastPage(filtered.length);
   const page = Math.min(f.page, last);
@@ -327,9 +333,10 @@ function render() {
   $("rows").replaceChildren(...filtered.slice(start, start + lib.PAGE_SIZE).map(row));
 
   for (const pager of document.querySelectorAll(".pager")) renderPager(pager, page, last);
+  const { sort, desc } = lib.effectiveSort(f);
   for (const a of document.querySelectorAll("[data-sort]")) {
     const mark = a.nextElementSibling;
-    mark.textContent = a.dataset.sort === f.sort ? (f.desc ? " ▼" : " ▲") : "";
+    mark.textContent = a.dataset.sort === sort ? (desc ? " ▼" : " ▲") : "";
   }
 }
 
@@ -478,10 +485,7 @@ $("filters").addEventListener("submit", (e) => e.preventDefault());
 for (const a of document.querySelectorAll("[data-sort]")) {
   a.addEventListener("click", (e) => {
     e.preventDefault();
-    const key = a.dataset.sort;
-    const f = state.filters;
-    const desc = key === f.sort ? !f.desc : lib.DESC_FIRST.has(key);
-    setFilters({ sort: key, desc }, { keepPage: false });
+    setFilters(lib.nextSort(state.filters, a.dataset.sort));
   });
 }
 
@@ -495,6 +499,7 @@ $("fetch-form").addEventListener("submit", (e) => {
   }
 });
 
+$("stop").addEventListener("click", () => state.fetching?.abort());
 $("load-older").addEventListener("click", loadOlder);
 $("refresh").addEventListener("click", refresh);
 

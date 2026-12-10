@@ -80,12 +80,32 @@ test("the filters select clips", () => {
 });
 
 test("the sort", () => {
-  const clips = [clip("a", { views: 1 }), clip("b", { views: 3 }), clip("c", { views: 2 })];
-  const ids = (sort, desc) => lib.sortClips([...clips], sort, desc, new Map()).map((c) => c.id);
-  assert.deepEqual(ids(null, false), ["b", "c", "a"]);
+  const clips = [
+    clip("a", { views: 1, created: 20 }),
+    clip("b", { views: 3, created: 10 }),
+    clip("c", { views: 2, created: 30 }),
+  ];
+  const ids = (sort, desc) =>
+    lib.sortClips([...clips], { ...lib.defaultFilters(), sort, desc }, new Map()).map((c) => c.id);
+  // newest first without a key
+  assert.deepEqual(ids(null, false), ["c", "a", "b"]);
+  assert.deepEqual(ids("a", false), ["b", "a", "c"]);
   assert.deepEqual(ids("v", false), ["a", "c", "b"]);
   assert.deepEqual(ids("v", true), ["b", "c", "a"]);
   assert.deepEqual(ids("t", true), ["c", "b", "a"]);
+});
+
+test("a click on a sort header", () => {
+  const f = (sort, desc) => ({ ...lib.defaultFilters(), sort, desc });
+  // the date is the default sort: a click gives the oldest first
+  assert.deepEqual(lib.nextSort(f(null, false), "a"), { sort: "a", desc: false });
+  // and the next click goes back to the default, without a key
+  assert.deepEqual(lib.nextSort(f("a", false), "a"), { sort: null, desc: false });
+  assert.deepEqual(lib.nextSort(f(null, false), "v"), { sort: "v", desc: true });
+  assert.deepEqual(lib.nextSort(f("v", true), "v"), { sort: "v", desc: false });
+  assert.deepEqual(lib.nextSort(f("v", true), "t"), { sort: "t", desc: false });
+  assert.deepEqual(lib.nextSort(f("v", true), "a"), { sort: null, desc: false });
+  assert.deepEqual(lib.effectiveSort(f(null, false)), { sort: "a", desc: true });
 });
 
 test("the page numbers", () => {

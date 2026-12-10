@@ -23,7 +23,7 @@ export const DESC_FIRST = new Set(["d", "v", "a"]);
  * their inputs (a date is the value of a datetime-local input, in local
  * time). `category` is a game id ("" for clips without a category) or null
  * for any; `clipper` is a user id or null. `sort` is a key of SORT_KEYS or
- * null (views, descending).
+ * null (the default sort: newest first, see effectiveSort).
  */
 export function defaultFilters() {
   return {
@@ -159,11 +159,28 @@ export function applyFilters(clips, f) {
   );
 }
 
+/** The sort of the filters: without a key, by date, newest first. */
+export function effectiveSort(f) {
+  return f.sort ? { sort: f.sort, desc: f.desc } : { sort: "a", desc: true };
+}
+
 /**
- * Sorts the clips in place. Without a key, by views, descending. `games`
- * maps the game ids to their names.
+ * The sort after a click on the header of `key`: the other direction for
+ * the current key, else the first direction of the key. The default sort
+ * has no key, so that it is not in the URL.
  */
-export function sortClips(clips, sort, desc, games) {
+export function nextSort(f, key) {
+  const current = effectiveSort(f);
+  const desc = key === current.sort ? !current.desc : DESC_FIRST.has(key);
+  return key === "a" && desc ? { sort: null, desc: false } : { sort: key, desc };
+}
+
+/**
+ * Sorts the clips in place (see effectiveSort). `games` maps the game ids
+ * to their names.
+ */
+export function sortClips(clips, f, games) {
+  const { sort, desc } = effectiveSort(f);
   const text = (get) => (a, b) => get(a).localeCompare(get(b));
   const num = (get) => (a, b) => get(a) - get(b);
   const compare = {
@@ -174,7 +191,6 @@ export function sortClips(clips, sort, desc, games) {
     c: text((c) => c.creator_name),
     a: num((c) => c.created),
   };
-  if (!sort) return clips.sort((a, b) => b.views - a.views);
   const cmp = compare[sort];
   return clips.sort(desc ? (a, b) => cmp(b, a) : cmp);
 }

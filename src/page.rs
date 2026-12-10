@@ -280,6 +280,8 @@ fn fetch_form(login: Option<&str>, error: Option<&str>) -> Markup {
             div { button #fetch-button type="submit" { "Fetch Clips" } }
             div #status .(status) hidden {
                 span.spinner #spinner role="status" {}
+                // before the text, which changes its width while the clips come
+                button.small.danger #stop type="button" hidden { "Stop" }
                 span #status-text {}
             }
             div #error .(status) hidden[error.is_none()] { (error.unwrap_or_default()) }
