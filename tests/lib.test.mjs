@@ -216,6 +216,12 @@ test("an update fetches the new time, the holes and the last hour again", () => 
   assert.deepEqual(lib.olderRanges(coverage, 10_000), [[8000, 10_000], [2000, 3000], [0, 1000]]);
 });
 
+test("the UTF-8 length is the length of the encoding", () => {
+  for (const text of ["", "abc", "Привіт", "Pokémon", "日本語", "emoji 😂🎉", "\ud800 lone"]) {
+    assert.equal(lib.utf8Length(text), new TextEncoder().encode(text).length, text);
+  }
+});
+
 test("bytes for people", () => {
   assert.equal(lib.formatBytes(512), "512 B");
   assert.equal(lib.formatBytes(1536), "1.5 KB");

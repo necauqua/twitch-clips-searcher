@@ -3,9 +3,11 @@
 // one JSON object on each line), and renders the table.
 //
 // IndexedDB ("clipsearch"):
-// - streamers: {id, login, display_name, created, coverage, fetched}, where
-//   coverage is the sorted list of [start, end] (Unix seconds) of which the
-//   cache has all the clips (see lib.addInterval).
+// - streamers: {id, login, display_name, created, coverage, fetched, count,
+//   bytes}, where coverage is the sorted list of [start, end] (Unix seconds)
+//   of which the cache has all the clips (see lib.addInterval), and count
+//   and bytes are the number and the approximate size of its cached clips
+//   (see lib.clipBytes; undefined when unknown, see recount).
 // - clips: the clips of /api/clips, with their `broadcaster` id.
 // - games: the names of the games (categories), by id.
 
@@ -83,6 +85,116 @@ async function put(name, values, keys) {
   const s = tx.objectStore(name);
   values.forEach((v, i) => s.put(v, keys?.[i]));
   await complete(tx);
+}
+
+/** Runs `work` with a readwrite transaction of the stores, until the commit. */
+async function transaction(names, work) {
+  const tx = db.transaction(names, "readwrite");
+  work(tx);
+  await complete(tx);
+}
+
+/**
+ * Changes the record of a streamer in the transaction, from its version in
+ * the database (another tab can have changed it), and copies it into
+ * state.streamer when that is this streamer.
+ */
+function updateStreamer(tx, id, mutate) {
+  const streamers = tx.objectStore("streamers");
+  const get = streamers.get(id);
+  get.onsuccess = () => {
+    const record = get.result ?? { id, coverage: [], count: 0, bytes: 0 };
+    mutate(record);
+    streamers.put(record);
+    if (state.streamer?.id === id) Object.assign(state.streamer, record);
+  };
+}
+
+/** Adds to the counters of a record, when it has them. */
+function addCounts(record, count, bytes) {
+  if (record.count === undefined) return;
+  record.count += count;
+  record.bytes += bytes;
+}
+
+/**
+ * Writes the clips of a streamer, and changes its counters by the
+ * difference: a clip that the cache has changes only the size.
+ */
+function saveClips(id, clips) {
+  return transaction(["clips", "streamers"], (tx) => {
+    const store = tx.objectStore("clips");
+    let count = 0;
+    let bytes = 0;
+    let pending = clips.length;
+    for (const clip of clips) {
+      const get = store.get(clip.id);
+      get.onsuccess = () => {
+        if (get.result) bytes -= lib.clipBytes(get.result);
+        else count++;
+        bytes += lib.clipBytes(clip);
+        store.put(clip);
+        if (--pending === 0) updateStreamer(tx, id, (r) => addCounts(r, count, bytes));
+      };
+    }
+  });
+}
+
+/**
+ * Deletes clips of a streamer, then changes its record with `mutate` (and
+ * its counters), in the same transaction.
+ */
+function deleteClips(id, keys, mutate = () => {}) {
+  return transaction(["clips", "streamers"], (tx) => {
+    const store = tx.objectStore("clips");
+    let count = 0;
+    let bytes = 0;
+    let pending = keys.length;
+    const finish = () =>
+      updateStreamer(tx, id, (r) => {
+        addCounts(r, -count, -bytes);
+        mutate(r);
+      });
+    if (pending === 0) return finish();
+    for (const key of keys) {
+      const get = store.get(key);
+      get.onsuccess = () => {
+        if (get.result) {
+          count++;
+          bytes += lib.clipBytes(get.result);
+          store.delete(key);
+        }
+        if (--pending === 0) finish();
+      };
+    }
+  });
+}
+
+/**
+ * Counts the cached clips of a streamer again, one at a time (a cursor, so
+ * that they are not all in memory), and writes its counters. A write of
+ * clips at the same time can make them wrong again.
+ */
+async function recount(id) {
+  let count = 0;
+  let bytes = 0;
+  await new Promise((resolve, reject) => {
+    const cursor = store("clips").index("broadcaster").openCursor(id);
+    cursor.onsuccess = () => {
+      const c = cursor.result;
+      if (!c) return resolve();
+      count++;
+      bytes += lib.clipBytes(c.value);
+      c.continue();
+    };
+    cursor.onerror = () => reject(cursor.error);
+  });
+  await transaction(["streamers"], (tx) =>
+    updateStreamer(tx, id, (r) => {
+      r.count = count;
+      r.bytes = bytes;
+    }),
+  );
 }
 
 async function remove(name, keys) {
@@ -187,20 +299,26 @@ async function stream(ranges, limit, progress, signal) {
 async function handle(event, progress) {
   if (event.user) {
     const user = event.user;
-    let record = state.streamer?.id === user.id ? state.streamer : await request(store("streamers").get(user.id));
-    record ??= { id: user.id, coverage: [] };
-    Object.assign(record, {
-      login: user.login,
-      display_name: user.display_name,
-      created: Math.floor(Date.parse(user.created_at) / 1000),
-      fetched: Date.now(),
-    });
-    if (state.streamer?.id !== record.id) {
-      state.streamer = record;
-      state.clips = await cachedClips(record.id);
+    if (state.streamer?.id !== user.id) {
+      state.streamer = (await request(store("streamers").get(user.id))) ?? {
+        id: user.id,
+        coverage: [],
+        count: 0,
+        bytes: 0,
+      };
+      state.clips = await cachedClips(user.id);
       changed();
     }
-    await put("streamers", [record]);
+    await transaction(["streamers"], (tx) =>
+      updateStreamer(tx, user.id, (r) =>
+        Object.assign(r, {
+          login: user.login,
+          display_name: user.display_name,
+          created: Math.floor(Date.parse(user.created_at) / 1000),
+          fetched: Date.now(),
+        }),
+      ),
+    );
     render();
   } else if (event.games) {
     const ids = Object.keys(event.games);
@@ -216,7 +334,7 @@ async function handle(event, progress) {
       progress.seen.add(clip.id);
     }
     changed();
-    await put("clips", event.clips);
+    await saveClips(broadcaster, event.clips);
     showProgress(progress);
     scheduleRender();
   } else if (event.covered) {
@@ -230,12 +348,12 @@ async function handle(event, progress) {
     }
     stale.forEach((id) => state.clips.delete(id));
     if (stale.length) changed();
-    await remove("clips", stale);
+    await deleteClips(state.streamer.id, stale, (r) => {
+      r.coverage = lib.addInterval(r.coverage, event.covered);
+      r.fetched = Date.now();
+    });
     progress.covered = lib.addInterval(progress.covered, event.covered);
     progress.oldest = Math.min(progress.oldest ?? start, start);
-    state.streamer.coverage = lib.addInterval(state.streamer.coverage, event.covered);
-    state.streamer.fetched = Date.now();
-    await put("streamers", [state.streamer]);
     showProgress(progress);
     if (stale.length) scheduleRender();
   } else if (event.done) {
@@ -580,15 +698,23 @@ $("refresh").addEventListener("click", refresh);
 
 const dialog = $("cache");
 
+/**
+ * The table of the cache, from the counters of the streamers (see
+ * saveClips). A streamer without counters is counted first.
+ */
 async function renderCache() {
-  const streamers = await request(store("streamers").getAll());
+  let streamers = await request(store("streamers").getAll());
+  const unknown = streamers.filter((s) => s.count === undefined);
+  if (unknown.length) {
+    for (const s of unknown) await recount(s.id);
+    streamers = await request(store("streamers").getAll());
+  }
   const rows = [];
   let totalClips = 0;
   let totalBytes = 0;
   for (const streamer of streamers.sort((a, b) => b.fetched - a.fetched)) {
-    const clips = await request(store("clips").index("broadcaster").getAll(streamer.id));
-    const bytes = clips.reduce((sum, c) => sum + JSON.stringify(c).length, 0);
-    totalClips += clips.length;
+    const { count, bytes } = streamer;
+    totalClips += count;
     totalBytes += bytes;
 
     const tr = document.createElement("tr");
@@ -603,8 +729,8 @@ async function renderCache() {
     clear.type = "button";
     clear.className = "danger small";
     clear.textContent = "Clear";
-    clear.addEventListener("click", () => clearStreamer(streamer.id));
-    const cells = [name, clips.length.toLocaleString(), lib.formatBytes(bytes), range, clear];
+    clear.addEventListener("click", () => clearStreamer(streamer));
+    const cells = [name, count.toLocaleString(), lib.formatBytes(bytes), range, clear];
     cells.forEach((content, i) => {
       const td = document.createElement("td");
       if (i === 1 || i === 2) td.className = "number";
@@ -614,11 +740,26 @@ async function renderCache() {
     rows.push(tr);
   }
   $("cache-rows").replaceChildren(...rows);
-  let total = `${totalClips.toLocaleString()} clips of ${streamers.length} streamers, about ${lib.formatBytes(totalBytes)}.`;
-  const estimate = await navigator.storage?.estimate?.();
-  if (estimate?.usage) total += ` The browser storage of this site: ${lib.formatBytes(estimate.usage)}.`;
-  $("cache-total").textContent = total;
+  const plural = streamers.length === 1 ? "streamer" : "streamers";
+  $("cache-clips").textContent = totalClips.toLocaleString();
+  $("cache-streamers").textContent = `clips of ${streamers.length} ${plural}`;
+  $("cache-bytes").textContent = lib.formatBytes(totalBytes);
+  const usage = (await navigator.storage?.estimate?.())?.usage;
+  $("cache-usage-box").hidden = !usage;
+  $("cache-note").hidden = !usage;
+  $("cache-usage").textContent = usage ? lib.formatBytes(usage) : "";
 }
+
+$("cache-recount").addEventListener("click", async () => {
+  const button = $("cache-recount");
+  button.disabled = true;
+  try {
+    for (const s of await request(store("streamers").getAll())) await recount(s.id);
+    await renderCache();
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function forgetCurrent() {
   state.fetching?.abort();
@@ -628,7 +769,10 @@ function forgetCurrent() {
   render();
 }
 
-async function clearStreamer(id) {
+async function clearStreamer(streamer) {
+  const count = streamer.count?.toLocaleString() ?? "all the";
+  if (!confirm(`Delete the ${count} cached clips of ${streamer.display_name}?`)) return;
+  const id = streamer.id;
   if (state.streamer?.id === id) forgetCurrent();
   const keys = await request(store("clips").index("broadcaster").getAllKeys(id));
   await remove("clips", keys);
@@ -653,6 +797,26 @@ $("cache-open").addEventListener("click", () => {
   renderCache();
 });
 $("cache-close").addEventListener("click", () => dialog.close());
+
+// A click on the backdrop closes the dialog, also in the browsers without
+// `closedby`. The backdrop click has the dialog as its target, and it is
+// outside of the box of the dialog; a selection that starts in the dialog
+// and ends outside of it does not close it.
+const outside = (e) => {
+  const box = dialog.getBoundingClientRect();
+  return (
+    e.target === dialog &&
+    (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)
+  );
+};
+let downOutside = false;
+dialog.addEventListener("pointerdown", (e) => {
+  downOutside = outside(e);
+});
+dialog.addEventListener("click", (e) => {
+  if (downOutside && outside(e)) dialog.close();
+  downOutside = false;
+});
 
 // --- Start
 

@@ -65,6 +65,13 @@ https://clips.necauq.ua.
   `broadcaster`), `games`. At a `covered` event, the client deletes the
   cached clips of that window that did not come again (Twitch deleted
   them), and adds the window to `coverage`.
+- Each streamer record has `count` and `bytes` (the JSON of its clips in
+  UTF-8, `lib.clipBytes`; approximate, IndexedDB keeps another encoding).
+  Each write and delete of clips changes them in the same transaction, from
+  the stored clips and the stored record (`saveClips`, `deleteClips`,
+  `updateStreamer`), so that two tabs do not overwrite each other. The
+  cache dialog shows only the counters; "Recount" (and a record without
+  counters) counts the clips again with a cursor.
 - An update fetches the time that `coverage` does not have from its
   start to now, plus the last hour of the cache again (`UPDATE_OVERLAP`).
   "Load older clips" fetches all the time that it does not have. Both

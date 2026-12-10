@@ -335,6 +335,34 @@ export function olderRanges(coverage, now) {
   return gaps(coverage, 0, now);
 }
 
+const isHighSurrogate = (unit) => unit >= 0xd800 && unit < 0xdc00;
+const isLowSurrogate = (unit) => unit >= 0xdc00 && unit < 0xe000;
+
+/** The number of bytes of a text in UTF-8, without the encoding. */
+export function utf8Length(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (isHighSurrogate(unit) && isLowSurrogate(text.charCodeAt(i + 1))) {
+      // a surrogate pair: one character of 4 bytes
+      bytes += 4;
+      i++;
+    } else bytes += 3; // also a lone surrogate, which becomes U+FFFD
+  }
+  return bytes;
+}
+
+/**
+ * The approximate size of a cached clip: its JSON in UTF-8 (IndexedDB
+ * keeps another encoding, and its indexes and compression change the
+ * size on the disk).
+ */
+export function clipBytes(clip) {
+  return utf8Length(JSON.stringify(clip));
+}
+
 /** A number of bytes for people. */
 export function formatBytes(bytes) {
   const units = ["B", "KB", "MB", "GB"];

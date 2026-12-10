@@ -533,17 +533,65 @@ fn cache_dialog() -> Markup {
         .muted {
             color: var(--muted);
         }
+        .stats {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+            margin-bottom: 0.5rem;
+        }
+        .stats > div {
+            display: flex;
+            flex: 1 1 10rem;
+            flex-direction: column;
+            padding: 0.5rem 0.75rem;
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            background: var(--tertiary);
+        }
+        .stats .value {
+            color: var(--emphasis);
+            font-size: 1.5rem;
+            font-weight: 500;
+            font-variant-numeric: tabular-nums;
+        }
+        .stats .label {
+            color: var(--muted);
+            font-size: 0.875rem;
+        }
+        .note {
+            font-size: 0.875rem;
+        }
     };
     html! {
-        dialog #cache .(style) {
+        // closedby: Esc and a click on the backdrop close it (app.js does
+        // the click in the browsers without closedby)
+        dialog #cache .(style) closedby="any" {
             h2 { "Cache" }
-            p #cache-total.muted {}
+            div.stats {
+                div {
+                    span.value #cache-clips {}
+                    span.label #cache-streamers {}
+                }
+                div {
+                    span.value #cache-bytes {}
+                    span.label { "of clip data (approx.)" }
+                }
+                div #cache-usage-box hidden {
+                    span.value #cache-usage {}
+                    span.label { "browser storage used" }
+                }
+            }
+            p.muted.note #cache-note hidden {
+                "The actual storage used is larger because of database indexes, as well as old "
+                "versions of updated or deleted clips that are stored until browser runs a "
+                "background compaction."
+            }
             table {
                 thead {
                     tr {
                         th scope="col" { "Streamer" }
                         th.number scope="col" { "Clips" }
-                        th.number scope="col" { "Size" }
+                        th.number scope="col" { "Approx. size" }
                         th scope="col" { "Time range" }
                         th scope="col" {}
                     }
@@ -551,6 +599,8 @@ fn cache_dialog() -> Markup {
                 tbody #cache-rows {}
             }
             div.actions {
+                button #cache-recount type="button"
+                    title="Count the cached clips and their sizes again" { "Recount" }
                 button.danger #cache-clear-all type="button" { "Clear all" }
                 button #cache-close type="button" { "Close" }
             }
