@@ -30,4 +30,7 @@ just deploy  # build the image and run it on the production server
 
 ## License
 
+The original is Copyright (c) 2022 by Dan Book. This version is
+Copyright (c) 2026 Anton Bulakh <him@necauq.ua>.
+
 The Artistic License 2.0, like the original (see `LICENSE`).
