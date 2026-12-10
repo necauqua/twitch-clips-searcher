@@ -151,8 +151,8 @@ pub fn page(login: Option<&str>, error: Option<&str>) -> Markup {
                         "Your browser keeps the clips, so the next fetch gets only the new clips."
                     }
                     p {
-                        "One fetch gets at most 10,000 clips, newest first. "
-                        "To get older clips, use \"Load older clips\"."
+                        "The first fetch gets the newest 1,000 clips. "
+                        "\"Load all clips\" gets the rest, until you stop it."
                     }
                     p { "After fetching clips, they can be searched, sorted, and filtered further." }
                     noscript { p { "This site needs JavaScript." } }
@@ -311,7 +311,10 @@ fn clips() -> Markup {
                     a #streamer-link target="_blank" rel="noopener noreferrer" {}
                     span #coverage {}
                 }
-                button.small #load-older type="button" { "Load older clips" }
+                button.small #load-all type="button"
+                    title="Fetch all the clips that the cache does not have, until Stop" {
+                    "Load all clips"
+                }
                 button.small #refresh type="button"
                     title="Fetch all the cached clips again: new view counts, without deleted clips" {
                     "Refresh"

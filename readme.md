@@ -11,8 +11,9 @@ written again in Rust (axum, maud, pinkie).
   deletes it.
 - The clips come as a stream, so the table fills while the fetch runs.
 - Twitch gives at most about 1000 clips for one query. The server queries
-  small time windows, so it gets all the clips. One fetch gets at most
-  10,000 clips, newest first; "Load older clips" gets more.
+  small time windows, so it gets all the clips. The first fetch of a
+  streamer gets the newest 1,000 clips; "Load all clips" gets the rest,
+  until you stop it.
 - The URL has the streamer and all the filters: `/forsen?f=d10-30sV~funny`
   (see `encodeFilters` in `assets/lib.js`). A page with a streamer fetches
   the new clips when it opens.

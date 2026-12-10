@@ -13,8 +13,11 @@
 
 import * as lib from "lib";
 
-/** The most clips of one fetch; "Load older clips" gets more. */
-const LIMIT = 10_000;
+/**
+ * The most clips of the first fetch of a streamer, so that it is fast;
+ * "Load all clips" gets the rest. The other fetches have no limit.
+ */
+const FIRST_LIMIT = 1_000;
 
 /**
  * The shortest time between two renders while clips come. A slow render
@@ -366,13 +369,19 @@ async function handle(event, progress) {
 
 const now = () => Math.floor(Date.now() / 1000);
 
+/**
+ * The first fetch of a streamer: the newest clips, up to FIRST_LIMIT. Else
+ * all the clips since the last fetch (and the holes of stopped fetches).
+ */
 function update() {
   const coverage = state.streamer?.coverage ?? [];
-  run(lib.updateRanges(coverage, now()), LIMIT);
+  if (coverage.length === 0) run([[0, now()]], FIRST_LIMIT);
+  else run(lib.updateRanges(coverage, now()), Infinity);
 }
 
-function loadOlder() {
-  run(lib.olderRanges(state.streamer.coverage, now()), LIMIT);
+/** All the time that the cache does not cover, until Stop. */
+function loadAll() {
+  run(lib.missingRanges(state.streamer.coverage, now()), Infinity);
 }
 
 /** Fetches all the cached time again: new view counts, no deleted clips. */
@@ -388,7 +397,7 @@ function setBusy(busy) {
   $("spinner").hidden = !busy;
   $("stop").hidden = !busy;
   $("status").hidden = false;
-  for (const id of ["fetch-button", "load-older", "refresh"]) $(id).disabled = busy;
+  for (const id of ["fetch-button", "load-all", "refresh"]) $(id).disabled = busy;
   if (busy) setStatus("Fetching clips…");
 }
 
@@ -502,7 +511,10 @@ function render() {
   const coverage = streamer.coverage;
   $("coverage").textContent = coverage.length ? `, from ${formatDate(coverage[0][0])}` : "";
   const first = Math.max(streamer.created, 1_462_060_800);
-  $("load-older").hidden = coverage.length === 0 || coverage[0][0] <= first;
+  // hidden when the cache has all the time of the streamer without holes
+  // (the time since the last fetch is for the update)
+  const complete = coverage.length === 1 && coverage[0][0] <= first;
+  $("load-all").hidden = coverage.length === 0 || complete;
 
   setOptions($("f-category"), "Any Category", derived.categories, f.category);
   setOptions($("f-clipper"), "Any Clipper", derived.clippers, f.clipper);
@@ -691,7 +703,7 @@ $("fetch-form").addEventListener("submit", (e) => {
 });
 
 $("stop").addEventListener("click", () => state.fetching?.abort());
-$("load-older").addEventListener("click", loadOlder);
+$("load-all").addEventListener("click", loadAll);
 $("refresh").addEventListener("click", refresh);
 
 // --- Cache dialog

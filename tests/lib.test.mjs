@@ -212,8 +212,8 @@ test("an update fetches the new time, the holes and the last hour again", () => 
   ]);
   // never older than the cache
   assert.deepEqual(lib.updateRanges([[9000, 9500]], 10_000), [[9000, 10_000]]);
-  // "Load older" fetches all that the cache does not have
-  assert.deepEqual(lib.olderRanges(coverage, 10_000), [[8000, 10_000], [2000, 3000], [0, 1000]]);
+  // "Load all" fetches all that the cache does not have
+  assert.deepEqual(lib.missingRanges(coverage, 10_000), [[8000, 10_000], [2000, 3000], [0, 1000]]);
 });
 
 test("the UTF-8 length is the length of the encoding", () => {

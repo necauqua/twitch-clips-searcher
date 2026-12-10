@@ -330,8 +330,8 @@ export function updateRanges(coverage, now) {
   return [[recent, now], ...gaps(coverage, oldest, recent)];
 }
 
-/** The ranges of "Load older clips": all the time that the cache does not cover. */
-export function olderRanges(coverage, now) {
+/** The ranges of "Load all clips": all the time that the cache does not cover. */
+export function missingRanges(coverage, now) {
   return gaps(coverage, 0, now);
 }
 

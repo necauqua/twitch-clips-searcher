@@ -72,11 +72,14 @@ https://clips.necauq.ua.
   `updateStreamer`), so that two tabs do not overwrite each other. The
   cache dialog shows only the counters; "Recount" (and a record without
   counters) counts the clips again with a cursor.
-- An update fetches the time that `coverage` does not have from its
-  start to now, plus the last hour of the cache again (`UPDATE_OVERLAP`).
-  "Load older clips" fetches all the time that it does not have. Both
-  stop at 10,000 clips. "Refresh" fetches all the time of the cache again
-  (new view counts, no deleted clips).
+- The first fetch of a streamer gets the newest 1,000 clips
+  (`FIRST_LIMIT`). After that, an update fetches the time that
+  `coverage` does not have from its start to now, plus the last hour of
+  the cache again (`UPDATE_OVERLAP`). "Load all clips" fetches all the
+  time that it does not have. "Refresh" fetches all the time of the cache
+  again (new view counts, no deleted clips). These have no limit: they
+  run until the end or until Stop (the client sends a new request when
+  the server stops at `CLIPSEARCH_MAX_CLIPS`).
 
 ## Conventions
 
