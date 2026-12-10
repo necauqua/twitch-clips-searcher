@@ -79,6 +79,69 @@ test("the filters select clips", () => {
   assert.deepEqual(ids({ dmax: "10" }), ["c"]);
 });
 
+test("the search text is normalized", () => {
+  assert.equal(lib.normalize("Pokémon CAFÉ"), "pokemon cafe");
+  assert.equal(lib.normalize("ｆｕｎｎｙ"), "funny");
+  assert.equal(lib.normalize("ﬁre"), "fire");
+  assert.equal(lib.normalize("Привіт"), "привіт");
+});
+
+test("the keys of the clips do not go into IndexedDB", () => {
+  const c = clip("a", { title: "Some Title 2" });
+  lib.titleKey(c);
+  lib.sortClips([c, clip("b")], { ...lib.defaultFilters(), sort: "t" }, new Map());
+  // IndexedDB keeps the structured clone of a value
+  assert.deepEqual(Object.keys(structuredClone(c)), Object.keys(clip("a")));
+  assert.equal(Object.getOwnPropertySymbols(structuredClone(c)).length, 0);
+});
+
+test("the search terms", () => {
+  assert.deepEqual(lib.parseQuery(""), { include: [], exclude: [] });
+  assert.deepEqual(lib.parseQuery('Funny "Chat  Moment" -fail -"bad clip" - ""'), {
+    include: ["funny", "chat  moment"],
+    exclude: ["fail", "bad clip"],
+  });
+  // a quote without its end goes to the end
+  assert.deepEqual(lib.parseQuery('win "big pl'), { include: ["win", "big pl"], exclude: [] });
+});
+
+test("the title search", () => {
+  const clips = [
+    clip("a", { title: "Funny chat moment" }),
+    clip("b", { title: "funny FAIL" }),
+    clip("c", { title: "Pokémon moment, chat" }),
+  ];
+  const ids = (title) =>
+    lib.applyFilters(clips, { ...lib.defaultFilters(), title }).map((c) => c.id);
+  assert.deepEqual(ids("funny"), ["a", "b"]);
+  assert.deepEqual(ids("chat moment"), ["a", "c"]);
+  assert.deepEqual(ids('"chat moment"'), ["a"]);
+  assert.deepEqual(ids("funny -fail"), ["a"]);
+  assert.deepEqual(ids('-"chat moment"'), ["b", "c"]);
+  assert.deepEqual(ids("pokemon"), ["c"]);
+  assert.deepEqual(ids("  "), ["a", "b", "c"]);
+});
+
+test("the filter keeps the order of the sort", () => {
+  const clips = Array.from({ length: 50 }, (_, i) =>
+    clip(String(i), { views: (i * 37) % 50, duration: i % 7 }),
+  );
+  const f = { ...lib.defaultFilters(), sort: "v", desc: true, dmax: "3" };
+  const sortThenFilter = lib.applyFilters(lib.sortClips([...clips], f, new Map()), f);
+  const filterThenSort = lib.sortClips(lib.applyFilters(clips, f), f, new Map());
+  assert.deepEqual(sortThenFilter, filterThenSort);
+});
+
+test("the text sort ignores the case and the accents, and orders the numbers", () => {
+  const titles = ["clip 10", "Clip 2", "élan", "Banana", "apple"];
+  const clips = titles.map((title, i) => clip(String(i), { title }));
+  const sorted = lib.sortClips(clips, { ...lib.defaultFilters(), sort: "t" }, new Map());
+  assert.deepEqual(
+    sorted.map((c) => c.title),
+    ["apple", "Banana", "Clip 2", "clip 10", "élan"],
+  );
+});
+
 test("the sort", () => {
   const clips = [
     clip("a", { views: 1, created: 20 }),

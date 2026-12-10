@@ -136,7 +136,58 @@ function number(value) {
   return Number.isNaN(n) ? null : n;
 }
 
-/** The clips that pass the filters. */
+/**
+ * A text for the search: compatibility forms (full-width letters,
+ * ligatures) to their plain letters, without accents, in lowercase.
+ */
+export function normalize(text) {
+  return text.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+// The keys of the search and of the sort are made once for each clip
+// object, in properties with symbol keys: they are faster than a WeakMap,
+// and IndexedDB does not keep them (structured clone skips symbol keys).
+const TITLE_SEARCH = Symbol("title search");
+const TITLE_SORT = Symbol("title sort");
+const CLIPPER_SORT = Symbol("clipper sort");
+
+/** The normalized title of a clip, for the search. */
+export function titleKey(clip) {
+  return (clip[TITLE_SEARCH] ??= normalize(clip.title));
+}
+
+/**
+ * The key of a text for the text sorts: normalized, with each number
+ * padded with zeros, so that "clip 2" comes before "clip 10".
+ */
+export function sortKey(text) {
+  return normalize(text).replace(/\d+/g, (digits) => digits.padStart(12, "0"));
+}
+
+/**
+ * The terms of a title search: words and `"phrases"` that the title must
+ * have, and `-words` and `-"phrases"` that it must not have. A quote
+ * without its end goes to the end of the text. Normalized (see normalize).
+ */
+export function parseQuery(text) {
+  const include = [];
+  const exclude = [];
+  const TERM = /(-?)(?:"([^"]*)"?|(\S+))/g;
+  for (const [, minus, phrase, word] of normalize(text).matchAll(TERM)) {
+    const term = (phrase ?? word).trim();
+    // also a lone "-", which is no term
+    if (!term || (!minus && term === "-")) continue;
+    (minus ? exclude : include).push(term);
+  }
+  return { include, exclude };
+}
+
+/** Whether a normalized title matches the terms of parseQuery. */
+export function matchesQuery(key, { include, exclude }) {
+  return include.every((t) => key.includes(t)) && !exclude.some((t) => key.includes(t));
+}
+
+/** The clips that pass the filters, in the same order. */
 export function applyFilters(clips, f) {
   const from = localToUnix(f.from);
   const to = localToUnix(f.to);
@@ -144,7 +195,8 @@ export function applyFilters(clips, f) {
   const dmax = number(f.dmax);
   const vmin = number(f.vmin);
   const vmax = number(f.vmax);
-  const title = f.title.toLowerCase();
+  const query = parseQuery(f.title);
+  const search = query.include.length > 0 || query.exclude.length > 0;
   return clips.filter(
     (c) =>
       (f.category === null || c.game === f.category) &&
@@ -155,7 +207,7 @@ export function applyFilters(clips, f) {
       (dmax === null || c.duration <= dmax) &&
       (vmin === null || c.views >= vmin) &&
       (vmax === null || c.views <= vmax) &&
-      (title === "" || c.title.toLowerCase().includes(title)),
+      (!search || matchesQuery(titleKey(c), query)),
   );
 }
 
@@ -175,6 +227,14 @@ export function nextSort(f, key) {
   return key === "a" && desc ? { sort: null, desc: false } : { sort: key, desc };
 }
 
+const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
+/**
+ * Compares two texts like the text sorts, for short lists (it is slower
+ * than sortKey for many texts).
+ */
+export const compareText = collator.compare;
+
 /**
  * Sorts the clips in place (see effectiveSort). `games` maps the game ids
  * to their names.
@@ -183,12 +243,18 @@ export function sortClips(clips, f, games) {
   const { sort, desc } = effectiveSort(f);
   const text = (get) => (a, b) => get(a).localeCompare(get(b));
   const num = (get) => (a, b) => get(a) - get(b);
+  const gameKeys = new Map();
+  const gameKey = (id) => {
+    let key = gameKeys.get(id);
+    if (key === undefined) gameKeys.set(id, (key = sortKey(games.get(id) ?? "")));
+    return key;
+  };
   const compare = {
-    t: text((c) => c.title),
+    t: text((c) => (c[TITLE_SORT] ??= sortKey(c.title))),
     d: num((c) => c.duration),
     v: num((c) => c.views),
-    g: text((c) => games.get(c.game) ?? ""),
-    c: text((c) => c.creator_name),
+    g: text((c) => gameKey(c.game)),
+    c: text((c) => (c[CLIPPER_SORT] ??= sortKey(c.creator_name))),
     a: num((c) => c.created),
   };
   const cmp = compare[sort];

@@ -14,8 +14,14 @@ import * as lib from "lib";
 /** The most clips of one fetch; "Load older clips" gets more. */
 const LIMIT = 10_000;
 
-/** The time between two renders while clips come. */
+/**
+ * The shortest time between two renders while clips come. A slow render
+ * (many clips) makes the time longer, see scheduleRender.
+ */
 const RENDER_INTERVAL = 250;
+
+/** The time from the last change of a filter input to the render. */
+const FILTER_DELAY = 50;
 
 const $ = (id) => document.getElementById(id);
 const login = document.body.dataset.login || null;
@@ -32,7 +38,17 @@ const state = {
   embedded: new Set(),
   /** The AbortController of the running fetch. */
   fetching: null,
+  /**
+   * The version of the clips and the game names: each change of them
+   * (see changed) makes the sorted clips and the option lists again.
+   */
+  version: 0,
 };
+
+/** The clips or the game names changed. */
+function changed() {
+  state.version++;
+}
 
 // --- IndexedDB
 
@@ -91,6 +107,7 @@ async function loadGames() {
   const s = store("games");
   const [keys, names] = await Promise.all([request(s.getAllKeys()), request(s.getAll())]);
   state.games = new Map(keys.map((k, i) => [k, names[i]]));
+  changed();
 }
 
 // --- Fetch
@@ -181,6 +198,7 @@ async function handle(event, progress) {
     if (state.streamer?.id !== record.id) {
       state.streamer = record;
       state.clips = await cachedClips(record.id);
+      changed();
     }
     await put("streamers", [record]);
     render();
@@ -188,6 +206,7 @@ async function handle(event, progress) {
     const ids = Object.keys(event.games);
     const names = Object.values(event.games);
     ids.forEach((id, i) => state.games.set(id, names[i]));
+    changed();
     await put("games", names, ids);
   } else if (event.clips) {
     const broadcaster = state.streamer.id;
@@ -196,6 +215,7 @@ async function handle(event, progress) {
       state.clips.set(clip.id, clip);
       progress.seen.add(clip.id);
     }
+    changed();
     await put("clips", event.clips);
     showProgress(progress);
     scheduleRender();
@@ -209,6 +229,7 @@ async function handle(event, progress) {
       }
     }
     stale.forEach((id) => state.clips.delete(id));
+    if (stale.length) changed();
     await remove("clips", stale);
     progress.covered = lib.addInterval(progress.covered, event.covered);
     progress.oldest = Math.min(progress.oldest ?? start, start);
@@ -274,21 +295,69 @@ const formatDate = (unix) => new Date(unix * 1000).toLocaleDateString();
 // --- Render
 
 let renderTimer = null;
+/** The time of the last render, in ms. */
+let renderTime = 0;
 
+/**
+ * A render soon, while clips come: after RENDER_INTERVAL, or 4 times the
+ * time of the last render when that is longer, so that the renders take
+ * at most a fifth of the time.
+ */
 function scheduleRender() {
-  renderTimer ??= setTimeout(() => {
-    renderTimer = null;
-    render();
-  }, RENDER_INTERVAL);
+  renderTimer ??= setTimeout(
+    () => {
+      renderTimer = null;
+      render();
+    },
+    Math.max(RENDER_INTERVAL, 4 * renderTime),
+  );
 }
 
-/** The names of the options of a select, to see when they changed. */
-const optionKeys = new WeakMap();
+let filterTimer = null;
 
+/** A render after FILTER_DELAY, again from the start at each call. */
+function renderAfterInput() {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(render, FILTER_DELAY);
+}
+
+/**
+ * The clips sorted by the sort of the filters, and the option lists of the
+ * selects. They change only with the clips (state.version) and the sort,
+ * so that a render only filters the sorted clips (the filter keeps the
+ * order).
+ */
+const derived = { version: -1, sort: null, sorted: [], categories: [], clippers: [] };
+
+function sortedClips(f) {
+  const { sort, desc } = lib.effectiveSort(f);
+  const sortKey = `${sort}${desc}`;
+  if (derived.version !== state.version) {
+    const categories = new Map();
+    const clippers = new Map();
+    for (const c of state.clips.values()) {
+      categories.set(c.game, state.games.get(c.game) ?? "");
+      clippers.set(c.creator_id, c.creator_name);
+    }
+    const byName = (a, b) => lib.compareText(a[1], b[1]);
+    derived.categories = [...categories].sort(byName);
+    derived.clippers = [...clippers].sort(byName);
+  }
+  if (derived.version !== state.version || derived.sort !== sortKey) {
+    derived.sorted = lib.sortClips([...state.clips.values()], f, state.games);
+    derived.version = state.version;
+    derived.sort = sortKey;
+  }
+  return derived.sorted;
+}
+
+/** The entries of the options of each select, to see when they changed. */
+const optionEntries = new WeakMap();
+
+/** The options of a select: the entries are [id, name] (see sortedClips). */
 function setOptions(select, any, entries, value) {
-  const key = entries.map(([id, name]) => `${id}\0${name}`).join("\0");
-  if (optionKeys.get(select) !== key) {
-    optionKeys.set(select, key);
+  if (optionEntries.get(select) !== entries) {
+    optionEntries.set(select, entries);
     const options = [new Option(any, "")];
     for (const [id, name] of entries) {
       // "" is "any", so a clip without a category has "_"
@@ -300,13 +369,15 @@ function setOptions(select, any, entries, value) {
 }
 
 function render() {
+  clearTimeout(filterTimer);
+  const started = performance.now();
   const streamer = state.streamer;
   $("clips").hidden = !streamer;
   if (!streamer) return;
   const f = state.filters;
-  const clips = [...state.clips.values()];
+  const sorted = sortedClips(f);
 
-  $("total").textContent = clips.length.toLocaleString();
+  $("total").textContent = sorted.length.toLocaleString();
   const link = $("streamer-link");
   link.textContent = streamer.display_name;
   link.href = `https://www.twitch.tv/${encodeURIComponent(streamer.login)}`;
@@ -315,17 +386,10 @@ function render() {
   const first = Math.max(streamer.created, 1_462_060_800);
   $("load-older").hidden = coverage.length === 0 || coverage[0][0] <= first;
 
-  const categories = new Map();
-  const clippers = new Map();
-  for (const c of clips) {
-    categories.set(c.game, state.games.get(c.game) ?? "");
-    clippers.set(c.creator_id, c.creator_name);
-  }
-  const byName = (a, b) => a[1].localeCompare(b[1]);
-  setOptions($("f-category"), "Any Category", [...categories].sort(byName), f.category);
-  setOptions($("f-clipper"), "Any Clipper", [...clippers].sort(byName), f.clipper);
+  setOptions($("f-category"), "Any Category", derived.categories, f.category);
+  setOptions($("f-clipper"), "Any Clipper", derived.clippers, f.clipper);
 
-  const filtered = lib.sortClips(lib.applyFilters(clips, f), f, state.games);
+  const filtered = lib.applyFilters(sorted, f);
   $("shown").textContent = filtered.length.toLocaleString();
   const last = lib.lastPage(filtered.length);
   const page = Math.min(f.page, last);
@@ -338,6 +402,7 @@ function render() {
     const mark = a.nextElementSibling;
     mark.textContent = a.dataset.sort === sort ? (desc ? " ▼" : " ▲") : "";
   }
+  renderTime = performance.now() - started;
 }
 
 const template = $("row").content.firstElementChild;
@@ -457,13 +522,21 @@ function writeUrl() {
   history.replaceState(null, "", `${location.pathname}${search ? `?${search}` : ""}${location.hash}`);
 }
 
-/** Changes the filters; each change goes back to page 1 unless `keepPage`. */
-function setFilters(changes, { keepPage = false } = {}) {
+/**
+ * Changes the filters; each change goes back to page 1 unless `keepPage`.
+ * A change from the inputs (`input`) has its values in the form already,
+ * and renders after FILTER_DELAY.
+ */
+function setFilters(changes, { keepPage = false, input = false } = {}) {
   Object.assign(state.filters, changes);
   if (!keepPage) state.filters.page = 1;
-  filtersToForm();
   writeUrl();
-  render();
+  if (input) {
+    renderAfterInput();
+  } else {
+    filtersToForm();
+    render();
+  }
 }
 
 const selectValue = (select) => (select.value === "" ? null : select.value === "_" ? "" : select.value);
@@ -471,7 +544,7 @@ const selectValue = (select) => (select.value === "" ? null : select.value === "
 $("filters").addEventListener("input", () => {
   const changes = { category: selectValue($("f-category")), clipper: selectValue($("f-clipper")) };
   for (const [key, input] of Object.entries(inputs)) changes[key] = input.value;
-  setFilters(changes);
+  setFilters(changes, { input: true });
 });
 
 $("filters").addEventListener("reset", (e) => {
@@ -551,6 +624,7 @@ function forgetCurrent() {
   state.fetching?.abort();
   state.streamer = null;
   state.clips = new Map();
+  changed();
   render();
 }
 
@@ -569,6 +643,7 @@ $("cache-clear-all").addEventListener("click", async () => {
   for (const name of ["streamers", "clips", "games"]) tx.objectStore(name).clear();
   await complete(tx);
   state.games = new Map();
+  changed();
   await renderCache();
 });
 
@@ -585,7 +660,10 @@ filtersToForm();
 if (login) {
   await loadGames();
   state.streamer = await findStreamer(login);
-  if (state.streamer) state.clips = await cachedClips(state.streamer.id);
+  if (state.streamer) {
+    state.clips = await cachedClips(state.streamer.id);
+    changed();
+  }
   render();
   update();
 }

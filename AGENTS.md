@@ -27,10 +27,20 @@ https://clips.necauq.ua.
   it from a CDN), light and dark from the system preference.
 - `src/asset.rs` - the static files at content-addressed paths.
 - `assets/lib.js` - the pure functions of the client: the filters and
-  their compact form in the `f` URL parameter, the sort, the pages, the
-  time intervals of the cache. The page imports it as `lib` (import map).
+  their compact form in the `f` URL parameter, the title search (words,
+  `"phrases"`, `-word`; normalized: no case, no accents, NFKD), the sort,
+  the pages, the time intervals of the cache. The page imports it as
+  `lib` (import map). The search and sort keys of a clip are made once,
+  in properties with symbol keys (faster than a `WeakMap`; IndexedDB
+  does not keep them).
 - `assets/app.js` - the client: IndexedDB, the fetch, the table, the
-  cache dialog.
+  cache dialog. It keeps the clips sorted and the option lists until the
+  clips (`state.version`, see `changed()`) or the sort change, so that a
+  render only filters (a linear scan). A filter input renders after
+  50 ms. While clips come, the time between renders is at least 4 times
+  the time of the last render.
+- `tests/bench.mjs` - the times of the filter and the sort for many
+  clips (`node tests/bench.mjs`).
 - `tests/lib.test.mjs` - the tests of `lib.js` (`node --test`).
 
 ## How the fetch works

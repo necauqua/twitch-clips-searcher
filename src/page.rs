@@ -361,7 +361,8 @@ fn filters() -> Markup {
         form #filters .(form_row()) {
             div { button.danger type="reset" { "Clear Filters" } }
             div {
-                input #f-title type="search" placeholder="Search Titles" aria-label="Search Titles";
+                input #f-title type="search" placeholder="Search Titles" aria-label="Search Titles"
+                    title="All the words must be in the title. \"a phrase\" must be in it as it is; -word and -\"a phrase\" must not be in it. The case and the accents do not matter.";
             }
             div {
                 select #f-category aria-label="Category" { option value="" { "Any Category" } }
