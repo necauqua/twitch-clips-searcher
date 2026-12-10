@@ -1,4 +1,10 @@
 //! The Twitch Helix API, with an app access token (client credentials).
+//!
+//! All the clients of the server share the app token, and so its rate
+//! limit (800 requests a minute). Thus all the requests to Helix go through
+//! one semaphore (at most [`MAX_IN_FLIGHT`] at the same time, in the order
+//! that they come), and all of them wait when the rate limit is almost
+//! used (see [`pause_for`]).
 
 use std::{
     collections::HashMap,
@@ -9,7 +15,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use eyre::{Result, bail, eyre};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::fetch::{ClipSource, Page};
 
@@ -25,6 +31,14 @@ const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 /// The number of tries of a request that fails with a 5xx status.
 const TRIES: u32 = 3;
 
+/// The most requests to Helix at the same time, for all the clients.
+const MAX_IN_FLIGHT: usize = 8;
+
+/// When fewer requests than this remain in the rate limit, all the
+/// requests wait until it resets. The requests that run at the same time
+/// (at most [`MAX_IN_FLIGHT`]) can still use some.
+const RESERVE: i64 = 20;
+
 pub struct Twitch {
     http: reqwest::Client,
     client_id: String,
@@ -32,6 +46,10 @@ pub struct Twitch {
     token: Mutex<Option<AppToken>>,
     /// The names of the games (categories) by id, for all requests.
     games: RwLock<HashMap<String, String>>,
+    /// The permits of the requests to Helix (see [`MAX_IN_FLIGHT`]).
+    permits: Semaphore,
+    /// No request to Helix starts before this time (see [`pause_for`]).
+    paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 struct AppToken {
@@ -137,7 +155,35 @@ impl Twitch {
             client_secret,
             token: Mutex::new(None),
             games: RwLock::default(),
+            permits: Semaphore::new(MAX_IN_FLIGHT),
+            paused_until: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Waits while the requests are paused for the rate limit.
+    async fn wait_for_rate_limit(&self) {
+        loop {
+            let until = *self.paused_until.lock().expect("not poisoned");
+            match until {
+                Some(until) if until > tokio::time::Instant::now() => {
+                    tokio::time::sleep_until(until).await;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Pauses all the requests when the rate limit is (almost) used.
+    fn note_rate_limit(&self, status: StatusCode, headers: &HeaderMap) {
+        let Some(wait) = pause_for(status, headers, Utc::now().timestamp()) else {
+            return;
+        };
+        let until = tokio::time::Instant::now() + wait;
+        let mut paused = self.paused_until.lock().expect("not poisoned");
+        if paused.is_none_or(|p| p < until) {
+            tracing::warn!(?wait, %status, "pausing the requests to twitch for the rate limit");
+            *paused = Some(until);
+        }
     }
 
     async fn token(&self) -> Result<String> {
@@ -169,31 +215,34 @@ impl Twitch {
         Ok(response.access_token)
     }
 
-    /// A GET request to Helix. It gets a new token after a 401, waits for
-    /// the rate limit after a 429, and tries again after a 5xx.
+    /// A GET request to Helix. It gets a new token after a 401, tries again
+    /// after a 429 (when the rate limit resets) and after a 5xx.
     async fn get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T> {
         let mut renewed = false;
         let mut tries = 0;
         loop {
             let token = self.token().await?;
-            let response = self
-                .http
-                .get(format!("{HELIX}/{endpoint}"))
-                .query(query)
-                .bearer_auth(&token)
-                .header("Client-Id", &self.client_id)
-                .send()
-                .await?;
+            let response = {
+                let _permit = self.permits.acquire().await.expect("never closed");
+                self.wait_for_rate_limit().await;
+                let response = self
+                    .http
+                    .get(format!("{HELIX}/{endpoint}"))
+                    .query(query)
+                    .bearer_auth(&token)
+                    .header("Client-Id", &self.client_id)
+                    .send()
+                    .await?;
+                self.note_rate_limit(response.status(), response.headers());
+                response
+            };
             match response.status() {
                 StatusCode::UNAUTHORIZED if !renewed => {
                     renewed = true;
                     self.token.lock().await.take();
                 }
-                StatusCode::TOO_MANY_REQUESTS => {
-                    let wait = rate_limit_wait(response.headers());
-                    tracing::warn!(?wait, "twitch rate limit");
-                    tokio::time::sleep(wait).await;
-                }
+                // note_rate_limit paused the requests
+                StatusCode::TOO_MANY_REQUESTS => {}
                 s if s.is_server_error() && tries + 1 < TRIES => {
                     tries += 1;
                     tracing::warn!(status = %s, endpoint, "twitch server error, trying again");
@@ -279,16 +328,78 @@ fn rfc3339(unix: i64) -> Result<String> {
     Ok(time.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
-/// The time until the rate limit of Twitch resets (its `Ratelimit-Reset`
-/// header has the Unix time of the reset).
-fn rate_limit_wait(headers: &HeaderMap) -> Duration {
-    let reset = headers
-        .get("ratelimit-reset")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<i64>().ok());
-    let wait = match reset {
-        Some(reset) => Duration::from_secs((reset - Utc::now().timestamp()).max(1) as u64),
+/// How long all the requests wait after a response (at the Unix time
+/// `now`): after a 429, or when fewer than [`RESERVE`] requests remain
+/// (`Ratelimit-Remaining`), until the rate limit resets (`Ratelimit-Reset`,
+/// a Unix time).
+fn pause_for(status: StatusCode, headers: &HeaderMap, now: i64) -> Option<Duration> {
+    let header = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok())
+    };
+    let remaining = header("ratelimit-remaining");
+    let low = remaining.is_some_and(|r| r < RESERVE);
+    if status != StatusCode::TOO_MANY_REQUESTS && !low {
+        return None;
+    }
+    let wait = match header("ratelimit-reset") {
+        Some(reset) => Duration::from_secs((reset - now).max(1) as u64),
         None => Duration::from_secs(5),
     };
-    wait.min(MAX_RATE_LIMIT_WAIT)
+    Some(wait.min(MAX_RATE_LIMIT_WAIT))
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::HeaderValue;
+
+    use super::*;
+
+    fn headers(remaining: Option<i64>, reset: Option<i64>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(r) = remaining {
+            headers.insert("ratelimit-remaining", HeaderValue::from(r));
+        }
+        if let Some(r) = reset {
+            headers.insert("ratelimit-reset", HeaderValue::from(r));
+        }
+        headers
+    }
+
+    #[test]
+    fn pauses_when_the_rate_limit_is_almost_used() {
+        let ok = StatusCode::OK;
+        let now = 1000;
+        assert_eq!(pause_for(ok, &headers(Some(500), Some(1030)), now), None);
+        assert_eq!(pause_for(ok, &headers(None, None), now), None);
+        assert_eq!(
+            pause_for(ok, &headers(Some(5), Some(1030)), now),
+            Some(Duration::from_secs(30))
+        );
+        // a reset in the past: wait a bit
+        assert_eq!(
+            pause_for(ok, &headers(Some(0), Some(990)), now),
+            Some(Duration::from_secs(1))
+        );
+        // never very long
+        assert_eq!(
+            pause_for(ok, &headers(Some(0), Some(5000)), now),
+            Some(MAX_RATE_LIMIT_WAIT)
+        );
+    }
+
+    #[test]
+    fn pauses_after_a_429() {
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(
+            pause_for(status, &headers(Some(500), Some(1010)), 1000),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            pause_for(status, &headers(None, None), 1000),
+            Some(Duration::from_secs(5))
+        );
+    }
 }

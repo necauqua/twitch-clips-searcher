@@ -12,7 +12,10 @@ https://clips.necauq.ua.
 - `src/lib.rs` - `Config`.
 - `src/twitch.rs` - the Helix client (app access token, 401/429/5xx
   handling, the cache of the game names) and `Clip`, the short form of a
-  clip that the clients get and keep.
+  clip that the clients get and keep. All the clients share the rate limit
+  of the app token (800 requests a minute): all the requests go through one
+  FIFO semaphore (8 at the same time), and all of them wait for the reset
+  when fewer than 20 requests remain or after a 429.
 - `src/fetch.rs` - the windowed fetch of the clips as a stream of `Event`s
   (see below). It uses the `ClipSource` trait, so that the tests use a fake
   Twitch with the cap of 1000 clips.
@@ -34,9 +37,12 @@ https://clips.necauq.ua.
 
 - Twitch gives at most about 1000 clips for one query, sorted by views.
   The server walks back in time from the end of each requested range, one
-  window at a time. A window with 900 or more clips is possibly
-  incomplete: the server fetches it again 8 times smaller (`SPLIT`), down
-  to 60 s. The size of the next window aims at 400 clips.
+  window at a time, then (after the first window ended) up to 4 windows
+  at the same time (`PARALLEL`). A window with 900 or more clips is
+  possibly incomplete: the server fetches it again as 8 smaller windows
+  (`SPLIT`), down to 60 s. The size of the next window aims at 400 clips.
+  The windows end in any order. At the limit, the fetch stops at once:
+  the windows that did not end are not covered.
 - The events: `user` (first), `games` (names of the game ids that come
   next), `clips`, `covered` (`[start, end]`, all the clips of that window
   came), and `done` (`{count, limited}`) or `error` at the end.
