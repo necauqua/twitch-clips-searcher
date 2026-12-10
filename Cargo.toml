@@ -17,6 +17,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 # web server
 axum = { version = "0.8.9", features = ["tracing"] }
 tokio-stream = "0.1.19" # the body of the clip stream
+futures-util = "0.3.34" # the pages of the windows that run at the same time
 sha2 = "0.10.9" # the content hashes of the assets
 
 # twitch

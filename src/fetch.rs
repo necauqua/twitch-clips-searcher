@@ -3,23 +3,25 @@
 //! Twitch gives at most about 1000 clips for one query (`started_at` to
 //! `ended_at`), sorted by views. To get all the clips of a time range, the
 //! fetch walks back in time from the end of the range, one window at a
-//! time. When a window gives that many clips, it is possibly incomplete:
-//! the fetch tries again with a much smaller window. The size of the next window
-//! follows the number of clips of the last one, so that most windows have
-//! a few hundred clips.
+//! time, with up to [`PARALLEL`] windows at the same time. When a window
+//! gives that many clips, it is possibly incomplete: the fetch splits it
+//! into much smaller windows. The size of the next window follows the
+//! number of clips of the last one, so that most windows have a few
+//! hundred clips.
 //!
 //! After all the clips of a window, the fetch sends [`Event::Covered`]: the
 //! client then has all the clips of that window, and it can delete the
 //! clips of the window that it has from an earlier fetch and that did not
-//! come again (Twitch deleted them).
+//! come again (Twitch deleted them). The windows can end in any order.
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
 };
 
 use eyre::Result;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -34,9 +36,9 @@ pub const SATURATED: usize = 900;
 /// is full.
 pub const MIN_WINDOW: i64 = 60;
 
-/// A full window becomes this many times smaller. Each full window costs 9
-/// pages of clips, so a large step is better than halving: a window that is
-/// too small costs only one query, and the next one is larger again.
+/// A full window becomes this many smaller windows. Each full window costs
+/// 9 pages of clips, so a large step is better than halving: a window that
+/// is too small costs only one query, and the next one is larger again.
 pub const SPLIT: i64 = 8;
 
 /// The largest window.
@@ -48,6 +50,11 @@ pub const FIRST_WINDOW: i64 = 24 * 3600;
 /// The number of clips that the fetch aims at for each window.
 pub const TARGET: i64 = 400;
 
+/// The most windows that the fetch queries at the same time. Twitch allows
+/// 800 requests a minute for the app token of the server (for all its
+/// clients).
+pub const PARALLEL: usize = 4;
+
 /// One page of clips of a query.
 pub struct Page {
     pub clips: Vec<Clip>,
@@ -56,7 +63,7 @@ pub struct Page {
 }
 
 /// Where the clips come from: Twitch, or a fake in the tests.
-pub trait ClipSource {
+pub trait ClipSource: Sync {
     /// A page of the clips of the broadcaster that were made from `start`
     /// to `end` (Unix seconds).
     fn clips_page(
@@ -101,9 +108,9 @@ pub enum Event {
 pub struct Closed;
 
 /// Sends the clips of the broadcaster in the `ranges` (Unix seconds,
-/// `[start, end]`), the most recent range first, until `limit` clips.
-/// The limit applies at the end of a window, so the fetch can send a few
-/// hundred clips more.
+/// `[start, end]`), the most recent range first, until `limit` clips. At
+/// the limit, the windows that did not end are not covered, and the fetch
+/// can have sent a few hundred clips more.
 pub async fn fetch(
     source: &impl ClipSource,
     broadcaster_id: &str,
@@ -111,6 +118,7 @@ pub async fn fetch(
     limit: usize,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), Closed> {
+    ranges.sort_by_key(|&(_, end)| Reverse(end));
     let mut fetch = Fetch {
         source,
         broadcaster_id,
@@ -119,7 +127,7 @@ pub async fn fetch(
         named_games: HashSet::new(),
         count: 0,
     };
-    let done = match fetch.ranges(&mut ranges, limit).await {
+    let done = match fetch.ranges(ranges, limit).await {
         Ok(limited) => Event::Done {
             count: fetch.count,
             limited,
@@ -156,73 +164,184 @@ struct Fetch<'a, S> {
     count: usize,
 }
 
+/// The windows of the ranges that the fetch did not start, from the most
+/// recent: it cuts the next window from the end of the current range.
+#[derive(Clone)]
+struct Cursor {
+    /// The ranges, the most recent first.
+    ranges: Vec<(i64, i64)>,
+    index: usize,
+    /// The end of the next window.
+    end: i64,
+}
+
+impl Cursor {
+    fn new(ranges: Vec<(i64, i64)>) -> Self {
+        let end = ranges.first().map_or(0, |&(_, end)| end);
+        Self {
+            ranges,
+            index: 0,
+            end,
+        }
+    }
+
+    /// The next window, of at most `size` seconds.
+    fn next(&mut self, size: i64) -> Option<(i64, i64)> {
+        while let Some(&(from, _)) = self.ranges.get(self.index) {
+            if self.end > from {
+                let start = (self.end - size).max(from);
+                let window = (start, self.end);
+                self.end = start;
+                return Some(window);
+            }
+            self.index += 1;
+            if let Some(&(_, end)) = self.ranges.get(self.index) {
+                self.end = end;
+            }
+        }
+        None
+    }
+
+    fn is_done(&self) -> bool {
+        self.clone().next(MIN_WINDOW).is_none()
+    }
+}
+
+/// A window that the fetch queries.
+struct Window {
+    start: i64,
+    end: i64,
+    /// The number of clips of its pages so far.
+    found: usize,
+}
+
+impl Window {
+    /// A window larger than the minimum is split when it is full.
+    fn can_split(&self) -> bool {
+        self.end - self.start > MIN_WINDOW
+    }
+
+    /// The smaller windows of a full window, the most recent first.
+    fn split(&self) -> Vec<(i64, i64)> {
+        let size = ((self.end - self.start) / SPLIT).max(MIN_WINDOW);
+        let mut pieces = Vec::new();
+        let mut end = self.end;
+        while end > self.start {
+            let start = (end - size).max(self.start);
+            pieces.push((start, end));
+            end = start;
+        }
+        pieces
+    }
+}
+
+/// A page of a window (by its id).
+async fn page(
+    source: &impl ClipSource,
+    broadcaster_id: &str,
+    id: usize,
+    (start, end): (i64, i64),
+    cursor: Option<String>,
+) -> (usize, Result<Page>) {
+    let page = source
+        .clips_page(broadcaster_id, start, end, cursor.as_deref())
+        .await;
+    (id, page)
+}
+
 impl<S: ClipSource> Fetch<'_, S> {
     async fn send(&self, event: Event) -> Result<(), Stop> {
         self.events.send(event).await.map_err(|_| Stop::Closed)
     }
 
-    /// Fetches the ranges; true when it stopped at the limit.
-    async fn ranges(&mut self, ranges: &mut [(i64, i64)], limit: usize) -> Result<bool, Stop> {
-        ranges.sort_by_key(|&(_, end)| Reverse(end));
+    /// Fetches the ranges (the most recent first); true when it stopped at
+    /// the limit.
+    async fn ranges(&mut self, ranges: Vec<(i64, i64)>, limit: usize) -> Result<bool, Stop> {
+        let (source, broadcaster_id) = (self.source, self.broadcaster_id);
+        let mut cursor = Cursor::new(ranges);
+        // the smaller windows of the full windows, the most recent first;
+        // they come before the windows of the cursor, which are older
+        let mut splits: VecDeque<(i64, i64)> = VecDeque::new();
+        let mut windows: HashMap<usize, Window> = HashMap::new();
+        let mut next_id = 0;
+        let mut pages = FuturesUnordered::new();
         let mut size = FIRST_WINDOW;
-        for &(from, to) in &*ranges {
-            let mut end = to;
-            while end > from {
-                if self.count >= limit {
-                    return Ok(true);
-                }
-                let start = (end - size).max(from);
-                let span = end - start;
-                let Some(found) = self.window(start, end, span > MIN_WINDOW).await? else {
-                    size = (span / SPLIT).max(MIN_WINDOW);
-                    continue;
-                };
-                self.send(Event::Covered([start, end])).await?;
-                end = start;
-                size = next_size(span, found);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Sends the clips of one window, and gives their number. When `split`
-    /// is true and the window is full, it stops early and gives `None`: the
-    /// caller fetches smaller windows.
-    async fn window(&mut self, start: i64, end: i64, split: bool) -> Result<Option<usize>, Stop> {
-        let mut found = 0;
-        let mut cursor = None;
+        // one window until the first one ends, so that the size of the
+        // windows fits the rate of the clips before more start
+        let mut parallel = 1;
         loop {
-            let page = self
-                .source
-                .clips_page(self.broadcaster_id, start, end, cursor.as_deref())
-                .await?;
-            found += page.clips.len();
-            let new: Vec<Clip> = page
-                .clips
-                .into_iter()
-                .filter(|c| self.seen.insert(c.id.clone()))
-                .collect();
-            self.name_games(&new).await?;
-            if !new.is_empty() {
-                self.count += new.len();
-                self.send(Event::Clips(new)).await?;
+            if self.count >= limit {
+                return Ok(!windows.is_empty() || !splits.is_empty() || !cursor.is_done());
             }
-            if found >= SATURATED {
-                if split {
-                    return Ok(None);
+            while windows.len() < parallel {
+                let Some((start, end)) = splits.pop_front().or_else(|| cursor.next(size)) else {
+                    break;
+                };
+                windows.insert(
+                    next_id,
+                    Window {
+                        start,
+                        end,
+                        found: 0,
+                    },
+                );
+                pages.push(page(source, broadcaster_id, next_id, (start, end), None));
+                next_id += 1;
+            }
+            let Some((id, result)) = pages.next().await else {
+                return Ok(false);
+            };
+            let page_ = result?;
+            let window = windows.get_mut(&id).expect("each page has its window");
+            window.found += page_.clips.len();
+            self.send_clips(page_.clips).await?;
+
+            let window = &windows[&id];
+            let (start, end, found) = (window.start, window.end, window.found);
+            if found >= SATURATED && window.can_split() {
+                let pieces = window.split();
+                size = size.min(pieces[0].1 - pieces[0].0);
+                for piece in pieces.into_iter().rev() {
+                    splits.push_front(piece);
                 }
+                windows.remove(&id);
+                continue;
+            }
+            if found >= SATURATED && page_.cursor.is_none() {
                 tracing::warn!(
-                    broadcaster_id = self.broadcaster_id,
+                    broadcaster_id,
                     start,
                     end,
                     "a window of the minimum size is full, some clips can be missing"
                 );
             }
-            cursor = page.cursor;
-            if cursor.is_none() {
-                return Ok(Some(found));
+            match page_.cursor {
+                Some(next) => {
+                    pages.push(page(source, broadcaster_id, id, (start, end), Some(next)))
+                }
+                None => {
+                    windows.remove(&id);
+                    self.send(Event::Covered([start, end])).await?;
+                    size = next_size(end - start, found);
+                    parallel = PARALLEL;
+                }
             }
         }
+    }
+
+    /// Sends the clips that the stream did not send before, after the
+    /// names of their games.
+    async fn send_clips(&mut self, clips: Vec<Clip>) -> Result<(), Stop> {
+        let new: Vec<Clip> = clips
+            .into_iter()
+            .filter(|c| self.seen.insert(c.id.clone()))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.name_games(&new).await?;
+        self.count += new.len();
+        self.send(Event::Clips(new)).await
     }
 
     /// Sends the names of the games of the clips that the stream did not
@@ -272,6 +391,8 @@ mod tests {
         clips: Vec<(i64, u64)>,
         cap: usize,
         queries: Mutex<usize>,
+        /// The queries that run now, and the most at the same time.
+        in_flight: Mutex<(usize, usize)>,
     }
 
     fn clip(index: usize, created: i64, views: u64) -> Clip {
@@ -299,6 +420,13 @@ mod tests {
             cursor: Option<&str>,
         ) -> Result<Page> {
             *self.queries.lock().unwrap() += 1;
+            {
+                let mut in_flight = self.in_flight.lock().unwrap();
+                in_flight.0 += 1;
+                in_flight.1 = in_flight.1.max(in_flight.0);
+            }
+            tokio::task::yield_now().await;
+            self.in_flight.lock().unwrap().0 -= 1;
             let mut found: Vec<(usize, &(i64, u64))> = self
                 .clips
                 .iter()
@@ -356,6 +484,7 @@ mod tests {
             clips,
             cap: 1000,
             queries: Mutex::new(0),
+            in_flight: Mutex::new((0, 0)),
         }
     }
 
@@ -368,6 +497,20 @@ mod tests {
             events.push(e);
         }
         events
+    }
+
+    /// The covered windows, merged where they touch.
+    fn merged(events: &[Event]) -> Vec<[i64; 2]> {
+        let mut windows = covered(events);
+        windows.sort();
+        let mut out: Vec<[i64; 2]> = Vec::new();
+        for [start, end] in windows {
+            match out.last_mut() {
+                Some(last) if last[1] >= start => last[1] = last[1].max(end),
+                _ => out.push([start, end]),
+            }
+        }
+        out
     }
 
     fn sent_clips(events: &[Event]) -> Vec<&Clip> {
@@ -419,13 +562,8 @@ mod tests {
                 limited: false
             })
         );
-        // the windows go back in time without holes
-        let windows = covered(&events);
-        assert_eq!(windows.first().unwrap()[1], NOW);
-        assert_eq!(windows.last().unwrap()[0], NOW - 500 * DAY);
-        for pair in windows.windows(2) {
-            assert_eq!(pair[0][0], pair[1][1]);
-        }
+        // the windows cover the range without holes
+        assert_eq!(merged(&events), vec![[NOW - 500 * DAY, NOW]]);
         // the window sizes adapt: far fewer queries than one for each day
         assert!(*fake.queries.lock().unwrap() < 400, "{:?}", fake.queries);
     }
@@ -455,24 +593,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_at_the_limit_after_a_window() {
+    async fn stops_at_the_limit() {
         let fake = fake();
         let events = run(&fake, vec![(NOW - 500 * DAY, NOW)], 300).await;
         let Some(Event::Done { count, limited }) = events.last() else {
             panic!("no done: {events:?}");
         };
         assert!(*limited);
-        assert!(*count >= 300 && *count < 300 + SATURATED, "{count}");
+        // the windows that run at the limit can add some clips
+        assert!(*count >= 300 && *count < 300 + PARALLEL * 1000, "{count}");
         assert_eq!(*count, sent_clips(&events).len());
-        let windows = covered(&events);
-        // the clips are the clips of the covered windows
-        let oldest = windows.last().unwrap()[0];
-        let expected = fake
-            .clips
-            .iter()
-            .filter(|(c, _)| (oldest..=NOW).contains(c))
-            .count();
-        assert_eq!(*count, expected);
+        // the newest time first
+        assert_eq!(covered(&events)[0][1], NOW);
+        assert!(merged(&events)[0][0] > NOW - 500 * DAY);
+    }
+
+    #[tokio::test]
+    async fn queries_windows_at_the_same_time() {
+        let fake = fake();
+        run(&fake, vec![(NOW - 500 * DAY, NOW)], usize::MAX).await;
+        let (_, most) = *fake.in_flight.lock().unwrap();
+        assert!(most > 1 && most <= PARALLEL, "{most}");
     }
 
     #[tokio::test]
@@ -480,9 +621,11 @@ mod tests {
         let fake = fake();
         let ranges = vec![(NOW - 300 * DAY, NOW - 290 * DAY), (NOW - 10 * DAY, NOW)];
         let events = run(&fake, ranges, usize::MAX).await;
-        let windows = covered(&events);
-        assert_eq!(windows.first().unwrap()[1], NOW);
-        assert_eq!(windows.last().unwrap()[0], NOW - 300 * DAY);
+        assert_eq!(covered(&events)[0][1], NOW);
+        assert_eq!(
+            merged(&events),
+            vec![[NOW - 300 * DAY, NOW - 290 * DAY], [NOW - 10 * DAY, NOW]]
+        );
         let clips = sent_clips(&events);
         assert!(clips.iter().all(|c| {
             (NOW - 300 * DAY..=NOW - 290 * DAY).contains(&c.created)
