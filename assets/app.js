@@ -574,44 +574,28 @@ function renderAfterInput() {
 }
 
 /**
- * The clips sorted by the sort of the filters, and the clippers and the
- * categories of the clips. They change only with the clips (state.version)
- * and the sort, so that a render only filters the sorted clips (the filter
- * keeps the order).
+ * The clips sorted by the sort of the filters, and the names of the
+ * clippers. They change only with the clips (state.version) and the sort,
+ * so that a render only filters the sorted clips (the filter keeps the
+ * order).
  */
 const derived = {
   version: -1,
   sort: null,
   sorted: [],
-  /** The entries of lib.suggest: {id, name, key, count}, most clips first. */
-  categories: [],
-  clippers: [],
-  /** The clippers, by id (the names of the pills). */
-  clipperById: new Map(),
+  /** The names of the clippers, by id (for the pills). */
+  clipperNames: new Map(),
 };
 
 const NO_CATEGORY = "(no category)";
 
 const categoryName = (id) => (id === "" ? NO_CATEGORY : (state.games.get(id) ?? id));
 
-/** The lists of the clippers and the categories, for the current clips. */
+/** The names of the clippers, for the current clips. */
 function updateLists() {
   if (derived.version === state.version) return;
-  const categories = new Map();
-  const clippers = new Map();
-  const add = (map, id, name) => {
-    const entry = map.get(id);
-    if (entry) entry.count++;
-    else map.set(id, { id, name, key: lib.normalize(name), count: 1 });
-  };
-  for (const c of state.clips.values()) {
-    add(categories, c.game, categoryName(c.game));
-    add(clippers, c.creator_id, c.creator_name);
-  }
-  const byCount = (a, b) => b.count - a.count || lib.compareText(a.name, b.name);
-  derived.categories = [...categories.values()].sort(byCount);
-  derived.clippers = [...clippers.values()].sort(byCount);
-  derived.clipperById = clippers;
+  derived.clipperNames = new Map();
+  for (const c of state.clips.values()) derived.clipperNames.set(c.creator_id, c.creator_name);
   // the sorted clips are for an older version
   derived.sort = null;
   derived.version = state.version;
@@ -869,11 +853,37 @@ $("filters").addEventListener("input", () => {
 
 // --- The pills and the suggestions of the search box
 
-/** The filter of each kind of token (see lib.activeToken). */
+/** The filter of each kind of token (see lib.activeToken), and its id and name in a clip. */
 const KINDS = {
-  by: { filter: "clippers", entries: () => derived.clippers },
-  in: { filter: "categories", entries: () => derived.categories },
+  by: { filter: "clippers", id: (c) => c.creator_id, name: (c) => c.creator_name },
+  in: { filter: "categories", id: (c) => c.game, name: (c) => categoryName(c.game) },
 };
+
+/** The entries of the last suggestions, and the key of their filters. */
+const suggestionCache = { key: null, entries: [] };
+
+/**
+ * The clippers or the categories of the token, with the number of the
+ * clips that pass the other filters: the ranges, the title (without the
+ * token) and the pills of the other kind. The pills of the same kind are
+ * not used, because a clip can have any of them.
+ */
+function suggestionEntries(token) {
+  const kind = KINDS[token.kind];
+  const f = {
+    ...state.filters,
+    title: lib.removeToken(search.value, token).text,
+    [kind.filter]: [],
+    page: 1,
+  };
+  const key = `${state.version} ${token.kind} ${lib.encodeFilters(f)}`;
+  if (suggestionCache.key !== key) {
+    const clips = lib.applyFilters(sortedClips(state.filters), f);
+    suggestionCache.entries = lib.suggestionEntries(clips, kind.id, kind.name);
+    suggestionCache.key = key;
+  }
+  return suggestionCache.entries;
+}
 
 function pill(kind, name, remove) {
   const span = document.createElement("span");
@@ -902,7 +912,7 @@ function renderPills() {
   const f = state.filters;
   $("pills").replaceChildren(
     ...f.clippers.map((id) =>
-      pill("by", derived.clipperById.get(id)?.name ?? id, () => removeId("clippers", id)),
+      pill("by", derived.clipperNames.get(id) ?? id, () => removeId("clippers", id)),
     ),
     ...f.categories.map((id) => pill("in", categoryName(id), () => removeId("categories", id))),
   );
@@ -923,50 +933,70 @@ function updateSuggestions() {
   const token =
     document.activeElement === search ? lib.activeToken(search.value, search.selectionStart) : null;
   if (!token) return closeSuggestions();
-  updateLists();
   const kind = KINDS[token.kind];
-  const entries = lib.suggest(kind.entries(), token.query, new Set(state.filters[kind.filter]));
+  const taken = new Set(state.filters[kind.filter]);
+  const entries = lib.suggest(suggestionEntries(token), token.query, taken);
   if (entries.length === 0) return closeSuggestions();
   suggested = { token, entries, selected: 0 };
-  suggestions.replaceChildren(
-    ...entries.map((entry, i) => {
-      const li = document.createElement("li");
-      li.id = `suggestion-${i}`;
-      li.setAttribute("role", "option");
-      const count = document.createElement("span");
-      count.className = "count";
-      count.textContent = entry.count.toLocaleString();
-      li.append(entry.name, count);
-      // keeps the focus in the search box
-      li.addEventListener("pointerdown", (e) => e.preventDefault());
-      li.addEventListener("click", () => accept(i));
-      return li;
-    }),
-  );
+  suggestions.replaceChildren();
+  suggestions.scrollTop = 0;
+  showMoreSuggestions();
   suggestions.hidden = false;
   search.setAttribute("aria-expanded", "true");
   select(0);
 }
 
+/**
+ * The list has all the entries, but makes their rows only SUGGESTION_ROWS
+ * at a time, when it scrolls to its end (a big streamer has tens of
+ * thousands of clippers).
+ */
+const SUGGESTION_ROWS = 100;
+
+function showMoreSuggestions(until = 0) {
+  const { entries } = suggested;
+  const start = suggestions.children.length;
+  const end = Math.min(entries.length, Math.max(start + SUGGESTION_ROWS, until + 1));
+  const rows = [];
+  for (let i = start; i < end; i++) {
+    const entry = entries[i];
+    const li = document.createElement("li");
+    li.id = `suggestion-${i}`;
+    li.setAttribute("role", "option");
+    const count = document.createElement("span");
+    count.className = "count";
+    count.textContent = entry.count.toLocaleString();
+    li.append(entry.name, count);
+    // keeps the focus in the search box
+    li.addEventListener("pointerdown", (e) => e.preventDefault());
+    li.addEventListener("click", () => accept(i));
+    rows.push(li);
+  }
+  suggestions.append(...rows);
+}
+
+suggestions.addEventListener("scroll", () => {
+  const { scrollTop, clientHeight, scrollHeight } = suggestions;
+  if (suggested && scrollTop + clientHeight > scrollHeight - 100) showMoreSuggestions();
+});
+
 function select(i) {
+  if (i >= suggestions.children.length) showMoreSuggestions(i);
+  suggestions.children[suggested.selected]?.setAttribute("aria-selected", "false");
   suggested.selected = i;
-  [...suggestions.children].forEach((li, j) => li.setAttribute("aria-selected", String(i === j)));
-  search.setAttribute("aria-activedescendant", `suggestion-${i}`);
-  suggestions.children[i].scrollIntoView({ block: "nearest" });
+  const li = suggestions.children[i];
+  li.setAttribute("aria-selected", "true");
+  search.setAttribute("aria-activedescendant", li.id);
+  li.scrollIntoView({ block: "nearest" });
 }
 
 /** Adds the suggestion as a pill, and removes its token from the text. */
 function accept(i) {
   const { token, entries } = suggested;
   const filter = KINDS[token.kind].filter;
-  const text = search.value;
-  // one space between the words before and after the token
-  const before = text.slice(0, token.start).trimEnd();
-  const after = text.slice(token.end).trimStart();
-  const title = before && after ? `${before} ${after}` : before ? `${before} ` : after;
+  const { text, caret } = lib.removeToken(search.value, token);
   closeSuggestions();
-  setFilters({ title, [filter]: [...state.filters[filter], entries[i].id] });
-  const caret = before ? before.length + 1 : 0;
+  setFilters({ title: text, [filter]: [...state.filters[filter], entries[i].id] });
   search.setSelectionRange(caret, caret);
 }
 

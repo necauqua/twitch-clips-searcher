@@ -153,6 +153,27 @@ test("the suggestions of a token", () => {
   assert.deepEqual(lib.suggest(entries, "", new Set(), 2).length, 2);
 });
 
+test("the text without the token", () => {
+  const text = "funny by:xq moment";
+  assert.deepEqual(lib.removeToken(text, lib.activeToken(text, 11)), { text: "funny moment", caret: 6 });
+  assert.deepEqual(lib.removeToken("by:xq", lib.activeToken("by:xq", 5)), { text: "", caret: 0 });
+  assert.deepEqual(lib.removeToken("funny in:ch", lib.activeToken("funny in:ch", 11)), { text: "funny ", caret: 6 });
+});
+
+test("the entries of the suggestions count the clips", () => {
+  const clips = [
+    clip("a", { creator_id: "1", creator_name: "Bob" }),
+    clip("b", { creator_id: "2", creator_name: "Ann" }),
+    clip("c", { creator_id: "1", creator_name: "Bob" }),
+    clip("d", { creator_id: "3", creator_name: "Émile" }),
+  ];
+  const entries = lib.suggestionEntries(clips, (c) => c.creator_id, (c) => c.creator_name);
+  assert.deepEqual(
+    entries.map((e) => [e.id, e.count, e.key]),
+    [["1", 2, "bob"], ["2", 1, "ann"], ["3", 1, "emile"]],
+  );
+});
+
 test("the filters with an effect", () => {
   assert.equal(lib.hasFilters({ ...lib.defaultFilters(), sort: "v", page: 3 }), false);
   assert.equal(lib.hasFilters({ ...lib.defaultFilters(), clippers: ["1"] }), true);

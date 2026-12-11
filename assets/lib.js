@@ -215,12 +215,12 @@ export function activeToken(text, caret) {
 }
 
 /**
- * Up to `limit` entries for a token query (see activeToken): first the
- * entries whose name starts with the query, then the ones that have it.
+ * The entries for a token query (see activeToken), up to `limit`: first
+ * the entries whose name starts with the query, then the ones that have it.
  * `entries` are {id, key, count}, sorted by count, most first; `key` is
  * the normalized name. The ids in `taken` are not in the result.
  */
-export function suggest(entries, query, taken = new Set(), limit = 8) {
+export function suggest(entries, query, taken = new Set(), limit = Infinity) {
   const q = normalize(query).trim();
   const starts = [];
   const contains = [];
@@ -235,6 +235,35 @@ export function suggest(entries, query, taken = new Set(), limit = 8) {
     }
   }
   return [...starts, ...contains].slice(0, limit);
+}
+
+/**
+ * The text without the token (see activeToken), with one space between
+ * the words before and after it, and the place of the caret there.
+ */
+export function removeToken(text, token) {
+  const before = text.slice(0, token.start).trimEnd();
+  const after = text.slice(token.end).trimStart();
+  const caret = before ? before.length + 1 : 0;
+  if (before && after) return { text: `${before} ${after}`, caret };
+  return { text: before ? `${before} ` : after, caret };
+}
+
+/**
+ * The entries of lib.suggest for the clips: each id (`idOf`) with its
+ * name (`nameOf`) and its number of clips, most clips first.
+ */
+export function suggestionEntries(clips, idOf, nameOf) {
+  const entries = new Map();
+  for (const c of clips) {
+    const id = idOf(c);
+    const entry = entries.get(id);
+    if (entry) entry.count++;
+    else entries.set(id, { id, name: nameOf(c), count: 1 });
+  }
+  const list = [...entries.values()];
+  for (const entry of list) entry.key = normalize(entry.name);
+  return list.sort((a, b) => b.count - a.count || compareText(a.name, b.name));
 }
 
 /** Whether filters other than the sort and the page have an effect. */
