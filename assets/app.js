@@ -8,7 +8,9 @@
 //   of which the cache has all the clips (see lib.addInterval), and count
 //   and bytes are the number and the approximate size of its cached clips
 //   (see lib.clipBytes; undefined when unknown, see recount).
-// - clips: the clips of /api/clips, with their `broadcaster` id.
+// - clips: the clips of /api/clips, with their `broadcaster` id; index
+//   "broadcaster_created" ([broadcaster, created, id]: the clips of a
+//   streamer, by time; see streamerRange and cachedClips).
 // - games: the names of the games (categories), by id.
 
 import * as lib from "lib";
@@ -70,12 +72,25 @@ const complete = (tx) =>
     tx.onerror = tx.onabort = () => reject(tx.error);
   });
 
+/**
+ * The clips of the first read of the cache, small so that the newest
+ * show soon, and of each read after it (see cachedClips).
+ */
+const FIRST_BATCH = 1_000;
+const LOAD_BATCH = 50_000;
+
+// Without a version: a new database gets version 1 and the schema, and an
+// existing database opens at its version.
 const db = await new Promise((resolve, reject) => {
-  const open = indexedDB.open("clipsearch", 1);
+  const open = indexedDB.open("clipsearch");
   open.onupgradeneeded = () => {
     const db = open.result;
     db.createObjectStore("streamers", { keyPath: "id" }).createIndex("login", "login");
-    db.createObjectStore("clips", { keyPath: "id" }).createIndex("broadcaster", "broadcaster");
+    db.createObjectStore("clips", { keyPath: "id" }).createIndex("broadcaster_created", [
+      "broadcaster",
+      "created",
+      "id",
+    ]);
     db.createObjectStore("games");
   };
   open.onsuccess = () => resolve(open.result);
@@ -83,6 +98,16 @@ const db = await new Promise((resolve, reject) => {
 });
 
 const store = (name, mode = "readonly") => db.transaction(name, mode).objectStore(name);
+
+/** The index of the clips of a streamer, by time (see streamerRange). */
+const byStreamer = (tx) => (tx ?? db.transaction("clips")).objectStore("clips").index("broadcaster_created");
+
+/**
+ * All the keys of the clips of a streamer in "broadcaster_created": a
+ * shorter array is less than a longer one with the same start, and an
+ * array is greater than all numbers.
+ */
+const streamerRange = (id) => IDBKeyRange.bound([id], [id, []]);
 
 async function put(name, values, keys) {
   const tx = db.transaction(name, "readwrite");
@@ -183,7 +208,7 @@ async function recount(id) {
   let count = 0;
   let bytes = 0;
   await new Promise((resolve, reject) => {
-    const cursor = store("clips").index("broadcaster").openCursor(id);
+    const cursor = byStreamer().openCursor(streamerRange(id));
     cursor.onsuccess = () => {
       const c = cursor.result;
       if (!c) return resolve();
@@ -214,9 +239,86 @@ async function findStreamer(login) {
   return found.sort((a, b) => b.fetched - a.fetched)[0] ?? null;
 }
 
-async function cachedClips(broadcaster) {
-  const clips = await request(store("clips").index("broadcaster").getAll(broadcaster));
-  return new Map(clips.map((c) => [c.id, c]));
+/**
+ * The newest `size` clips of a streamer with an index key up to `upper`
+ * (null: all), and the key before them (null: no more clips). A key
+ * cursor goes from the newest back over `size` keys (advance does not
+ * call the script for each key); one getAll reads the clips after that
+ * key. The key has the id, so that no clip is in two batches.
+ */
+function newestBatch(broadcaster, upper, size) {
+  return new Promise((resolve, reject) => {
+    const index = byStreamer();
+    const top = upper ?? [broadcaster, []];
+    const range = IDBKeyRange.bound([broadcaster], top);
+    const read = (window, next) => {
+      const get = index.getAll(window);
+      get.onsuccess = () => resolve({ clips: get.result, next });
+      get.onerror = () => reject(get.error);
+    };
+    const cursor = index.openKeyCursor(range, "prev");
+    let started = false;
+    cursor.onsuccess = () => {
+      const c = cursor.result;
+      if (!started && !c) return resolve({ clips: [], next: null });
+      if (!started) {
+        started = true;
+        return c.advance(size);
+      }
+      // fewer than `size` clips are left: all of them
+      if (!c) return read(range, null);
+      read(IDBKeyRange.bound(c.key, top, true), c.key);
+    };
+    cursor.onerror = () => reject(cursor.error);
+  });
+}
+
+/**
+ * The cached clips of a streamer, FIRST_BATCH and then LOAD_BATCH at a
+ * time, newest first (one read of all the clips of a big streamer is
+ * slow, and Firefox refuses results larger than about 246 MB). `batch`
+ * gets the clips after each batch.
+ */
+async function cachedClips(broadcaster, batch = () => {}) {
+  const clips = new Map();
+  let upper = null;
+  do {
+    const size = clips.size === 0 ? FIRST_BATCH : LOAD_BATCH;
+    const result = await newestBatch(broadcaster, upper, size);
+    for (const c of result.clips) clips.set(c.id, c);
+    batch(clips);
+    upper = result.next;
+  } while (upper !== null);
+  return clips;
+}
+
+/**
+ * Reads the cached clips of the streamer into state, with the status. The
+ * clips show from the first batch (the newest) on; after a failed read,
+ * no streamer is set.
+ */
+async function loadStreamer(record) {
+  const total = record.count;
+  let first = true;
+  try {
+    await cachedClips(record.id, (clips) => {
+      const n = clips.size;
+      const of = total > n ? ` of ${total.toLocaleString()}` : "";
+      setStatus(`Loading cached clips… ${n.toLocaleString()}${of}`);
+      state.streamer = record;
+      state.clips = clips;
+      changed();
+      if (first) render();
+      else scheduleRender();
+      first = false;
+    });
+  } catch (e) {
+    state.streamer = null;
+    state.clips = new Map();
+    changed();
+    render();
+    throw e;
+  }
 }
 
 async function loadGames() {
@@ -304,14 +406,14 @@ async function handle(event, progress) {
   if (event.user) {
     const user = event.user;
     if (state.streamer?.id !== user.id) {
-      state.streamer = (await request(store("streamers").get(user.id))) ?? {
-        id: user.id,
-        coverage: [],
-        count: 0,
-        bytes: 0,
-      };
-      state.clips = await cachedClips(user.id);
-      changed();
+      await loadStreamer(
+        (await request(store("streamers").get(user.id))) ?? {
+          id: user.id,
+          coverage: [],
+          count: 0,
+          bytes: 0,
+        },
+      );
     }
     await transaction(["streamers"], (tx) =>
       updateStreamer(tx, user.id, (r) =>
@@ -394,12 +496,13 @@ function refresh() {
 
 // --- Status
 
-function setBusy(busy) {
+/** A fetch (`stoppable`) or a read of the cache runs; the buttons wait. */
+function setBusy(busy, { stoppable = true } = {}) {
   $("spinner").hidden = !busy;
-  $("stop").hidden = !busy;
+  $("stop").hidden = !busy || !stoppable;
   $("status").hidden = false;
   for (const id of ["fetch-button", "load-all", "refresh"]) $(id).disabled = busy;
-  if (busy) setStatus("Fetching clips…");
+  if (busy) setStatus(stoppable ? "Fetching clips…" : "Loading cached clips…");
 }
 
 function setStatus(text) {
@@ -1006,7 +1109,7 @@ async function clearStreamer(streamer) {
   if (!confirm(`Delete the ${count} cached clips of ${streamer.display_name}?`)) return;
   const id = streamer.id;
   if (state.streamer?.id === id) forgetCurrent();
-  const keys = await request(store("clips").index("broadcaster").getAllKeys(id));
+  const keys = await request(byStreamer().getAllKeys(streamerRange(id)));
   await remove("clips", keys);
   await remove("streamers", [id]);
   await renderCache();
@@ -1061,14 +1164,23 @@ closeOnBackdrop(player);
 
 filtersToForm();
 if (login) {
-  await loadGames();
-  state.streamer = await findStreamer(login);
-  if (state.streamer) {
-    state.clips = await cachedClips(state.streamer.id);
-    changed();
+  setBusy(true, { stoppable: false });
+  let loaded = false;
+  try {
+    await loadGames();
+    const record = await findStreamer(login);
+    if (record) await loadStreamer(record);
+    loaded = true;
+    setStatus(null);
+  } catch (e) {
+    setStatus(null);
+    showError(`Cannot read the cached clips: ${e.message}`);
+  } finally {
+    setBusy(false);
+    $("status").hidden = $("status-text").textContent === "";
   }
   render();
-  update();
+  if (loaded) update();
 } else {
   render();
 }

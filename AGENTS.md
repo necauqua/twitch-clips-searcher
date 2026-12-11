@@ -92,6 +92,21 @@ https://clips.necauq.ua.
   markup. Test behavior: the fetch logic, the routes (status, redirects),
   and the pure JS.
 - Comments describe the current state, in ASD-STE100 English.
+- There are no IndexedDB migrations: the site was not public when the
+  schema was made. The client opens the database without a version (a
+  new one gets version 1 and the full schema). A change of the schema
+  after the release needs a version and an upgrade.
+- Browser checks (puppeteer-core, scripts in the untracked `local/`) run
+  in the sandbox against the debug server. Chromium needs
+  `FONTCONFIG_FILE` (a fonts.conf with DejaVu), else it crashes on the
+  first text of its own UI. Firefox (`browser: "firefox"`) needs a
+  writable `HOME` and `MOZ_DISABLE_CONTENT_SANDBOX=1`
+  (`MOZ_DISABLE_RDD_SANDBOX`, `MOZ_DISABLE_SOCKET_PROCESS_SANDBOX`,
+  `MOZ_DISABLE_GMP_SANDBOX` too), else its content processes crash.
+- IndexedDB reads stay small: Firefox refuses a result larger than about
+  246 MB ("The serialized value is too large"), so the clips of a
+  streamer come in batches (`cachedClips`), newest first: a small first
+  batch shows soon, and the default sort does not move it.
 - Deploy: `just deploy` builds the image with podman, loads it into docker
   on the SSH host in `CLIPSEARCH_DEPLOY_HOST` (in `.env`; the image before
   it stays as `localhost/clipsearch:previous`) and restarts the
