@@ -52,8 +52,10 @@ deploy:
     docker image prune -f > /dev/null
     EOF
 
+    # the body, and not only the status: without the server, the proxy can
+    # answer with a redirect
     for _ in $(seq 60); do
-        if curl -fsS "{{url}}/health" > /dev/null 2>&1; then
+        if [[ "$(curl -fsS --max-redirs 0 "{{url}}/health" 2> /dev/null)" == ok ]]; then
             echo "{{url}} is up"
             exit 0
         fi

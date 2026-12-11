@@ -116,8 +116,10 @@ https://clips.necauq.ua.
 - Deploy: `just deploy` builds the image with podman, loads it into docker
   on the SSH host in `CLIPSEARCH_DEPLOY_HOST` (in `.env`; the image before
   it stays as `localhost/clipsearch:previous`) and restarts the
-  `docker-clipsearch` unit. The config of the server is not in this
-  repository. The stream sends `X-Accel-Buffering: no`, so that a
+  `docker-clipsearch` unit, then waits for the `ok` of `/health`. The
+  config of the server is not in this repository. Its container does not
+  pull the image, so on a new server the image must be there (`just
+  deploy`) before the config that starts the unit. The stream sends `X-Accel-Buffering: no`, so that a
   reverse proxy (nginx) does not buffer it.
 - Do not write internal details of the infrastructure (host names, other
   projects, machine names) into this repository.
