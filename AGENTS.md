@@ -58,7 +58,13 @@ https://clips.necauq.ua.
   the windows that did not end are not covered.
 - The events: `user` (first), `games` (names of the game ids that come
   next), `clips`, `covered` (`[start, end]`, all the clips of that window
-  came), and `done` (`{count, limited}`) or `error` at the end.
+  came), `waiting` (seconds of a pause for the rate limit, sent once a
+  second at most while a page waits; 0 at its end), and `done`
+  (`{count, limited}`) or `error` (only an HTTP status: 404 no such
+  streamer, 502) at the end. The stream starts before the lookup of the
+  streamer, so that its `waiting` shows too. A bad request is an HTTP 400
+  without a body; the cause of a failure goes into the log, and the
+  client makes the message (`lib.fetchErrorMessage`).
 - The client asks for `ranges` (Unix seconds) and a `limit`. The server
   clamps the ranges to the account creation (not before May 2016) and to
   now, and the limit to `CLIPSEARCH_MAX_CLIPS`. When it stops at its own

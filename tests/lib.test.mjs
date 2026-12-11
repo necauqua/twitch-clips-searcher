@@ -159,6 +159,11 @@ test("the filters with an effect", () => {
   assert.equal(lib.hasFilters({ ...lib.defaultFilters(), dmin: "5" }), true);
 });
 
+test("the messages of a failed fetch", () => {
+  assert.match(lib.fetchErrorMessage(404), /no Twitch user/);
+  assert.match(lib.fetchErrorMessage(502), /\(502\)/);
+});
+
 test("the durations", () => {
   assert.equal(lib.formatDuration(30.2), "0:30");
   assert.equal(lib.formatDuration(59.6), "1:00");

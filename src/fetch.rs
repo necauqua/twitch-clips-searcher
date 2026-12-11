@@ -18,6 +18,8 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
+    pin::pin,
+    time::Duration,
 };
 
 use eyre::Result;
@@ -55,6 +57,10 @@ pub const TARGET: i64 = 400;
 /// clients).
 pub const PARALLEL: usize = 4;
 
+/// How often the fetch looks for a pause of the rate limit while it waits
+/// for a page (see [`Event::Waiting`]).
+pub const WAIT_POLL: Duration = Duration::from_secs(1);
+
 /// One page of clips of a query.
 pub struct Page {
     pub clips: Vec<Clip>,
@@ -79,6 +85,12 @@ pub trait ClipSource: Sync {
         &self,
         ids: &[&str],
     ) -> impl Future<Output = Result<HashMap<String, String>>> + Send;
+
+    /// The time until the requests start again, while they are paused for
+    /// the rate limit.
+    fn rate_limit_wait(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// An event of the stream, one JSON object on each line:
@@ -96,11 +108,16 @@ pub enum Event {
     /// The stream sent all the clips from the first to the second time
     /// (Unix seconds).
     Covered([i64; 2]),
+    /// The requests wait this many seconds for the rate limit of Twitch;
+    /// 0 when they do not wait any more.
+    Waiting(u64),
     /// The end of the stream. `limited` is true when the fetch stopped at
     /// the limit before the start of the ranges.
     Done { count: usize, limited: bool },
-    /// The fetch failed, the stream ends.
-    Error(String),
+    /// The fetch failed, the stream ends. Only an HTTP status (404: no
+    /// such streamer, 502: Twitch failed): the cause goes into the log,
+    /// not to the client.
+    Error(u16),
 }
 
 /// The receiver of the events closed (the client went away).
@@ -135,7 +152,7 @@ pub async fn fetch(
         Err(Stop::Closed) => return Err(Closed),
         Err(Stop::Failed(e)) => {
             tracing::warn!(error = %e, broadcaster_id, "fetch failed");
-            Event::Error(e.to_string())
+            Event::Error(502)
         }
     };
     events.send(done).await.map_err(|_| Closed)
@@ -162,6 +179,36 @@ struct Fetch<'a, S> {
     named_games: HashSet<String>,
     /// The number of clips that the stream sent.
     count: usize,
+}
+
+/// Awaits `future`, and meanwhile tells the client when the requests wait
+/// for the rate limit: [`Event::Waiting`] when a pause starts, and
+/// `Waiting(0)` when it ends (at the latest when `future` ends).
+pub async fn report_waits<T>(
+    source: &impl ClipSource,
+    events: &mpsc::Sender<Event>,
+    future: impl Future<Output = T>,
+) -> Result<T, Closed> {
+    let mut future = pin!(future);
+    let mut waiting = false;
+    let out = loop {
+        tokio::select! {
+            out = &mut future => break out,
+            () = tokio::time::sleep(WAIT_POLL) => {
+                let event = match source.rate_limit_wait() {
+                    Some(wait) if !waiting => Event::Waiting(wait.as_secs_f64().ceil() as u64),
+                    None if waiting => Event::Waiting(0),
+                    _ => continue,
+                };
+                waiting = !waiting;
+                events.send(event).await.map_err(|_| Closed)?;
+            }
+        }
+    };
+    if waiting {
+        events.send(Event::Waiting(0)).await.map_err(|_| Closed)?;
+    }
+    Ok(out)
 }
 
 /// The windows of the ranges that the fetch did not start, from the most
@@ -288,7 +335,10 @@ impl<S: ClipSource> Fetch<'_, S> {
                 pages.push(page(source, broadcaster_id, next_id, (start, end), None));
                 next_id += 1;
             }
-            let Some((id, result)) = pages.next().await else {
+            let next = report_waits(source, self.events, pages.next())
+                .await
+                .map_err(|_| Stop::Closed)?;
+            let Some((id, result)) = next else {
                 return Ok(false);
             };
             let page_ = result?;
@@ -393,6 +443,9 @@ mod tests {
         queries: Mutex<usize>,
         /// The queries that run now, and the most at the same time.
         in_flight: Mutex<(usize, usize)>,
+        /// The first query waits this long, like a pause of the rate limit.
+        first_wait: Duration,
+        paused_until: Mutex<Option<tokio::time::Instant>>,
     }
 
     fn clip(index: usize, created: i64, views: u64) -> Clip {
@@ -419,7 +472,17 @@ mod tests {
             end: i64,
             cursor: Option<&str>,
         ) -> Result<Page> {
-            *self.queries.lock().unwrap() += 1;
+            let first = {
+                let mut queries = self.queries.lock().unwrap();
+                *queries += 1;
+                *queries == 1
+            };
+            if first && !self.first_wait.is_zero() {
+                let until = tokio::time::Instant::now() + self.first_wait;
+                *self.paused_until.lock().unwrap() = Some(until);
+                tokio::time::sleep_until(until).await;
+                *self.paused_until.lock().unwrap() = None;
+            }
             {
                 let mut in_flight = self.in_flight.lock().unwrap();
                 in_flight.0 += 1;
@@ -455,6 +518,12 @@ mod tests {
                 .map(|&id| (id.to_owned(), format!("Game {id}")))
                 .collect())
         }
+
+        fn rate_limit_wait(&self) -> Option<Duration> {
+            let until = (*self.paused_until.lock().unwrap())?;
+            Some(until.saturating_duration_since(tokio::time::Instant::now()))
+                .filter(|wait| !wait.is_zero())
+        }
     }
 
     const DAY: i64 = 24 * 3600;
@@ -485,6 +554,8 @@ mod tests {
             cap: 1000,
             queries: Mutex::new(0),
             in_flight: Mutex::new((0, 0)),
+            first_wait: Duration::ZERO,
+            paused_until: Mutex::new(None),
         }
     }
 
@@ -670,6 +741,53 @@ mod tests {
         let result = fetch(&fake, "1", vec![(NOW - 500 * DAY, NOW)], usize::MAX, &tx).await;
         assert!(result.is_err());
         assert_eq!(*fake.queries.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tells_when_it_waits_for_the_rate_limit() {
+        let fake = Fake {
+            first_wait: Duration::from_secs(10),
+            ..fake()
+        };
+        let events = run(&fake, vec![(NOW - 20 * DAY, NOW)], usize::MAX).await;
+        let waits: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Waiting(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        // once at the start of the pause, then its end
+        assert_eq!(waits, vec![9, 0]);
+        let first_clips = events
+            .iter()
+            .position(|e| matches!(e, Event::Clips(_)))
+            .unwrap();
+        let end_of_wait = events.iter().position(|e| *e == Event::Waiting(0)).unwrap();
+        assert!(end_of_wait < first_clips);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tells_the_waits_of_any_request() {
+        // like the lookup of the streamer during a pause
+        let fake = fake();
+        let pause = Duration::from_secs(5);
+        *fake.paused_until.lock().unwrap() = Some(tokio::time::Instant::now() + pause);
+        let (tx, mut rx) = mpsc::channel(16);
+        let out = report_waits(&fake, &tx, async {
+            tokio::time::sleep(pause).await;
+            *fake.paused_until.lock().unwrap() = None;
+            "user"
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, "user");
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        assert_eq!(events, vec![Event::Waiting(4), Event::Waiting(0)]);
     }
 
     #[test]

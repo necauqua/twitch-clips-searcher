@@ -366,6 +366,7 @@ async function run(ranges, limit) {
   } finally {
     if (state.fetching === controller) {
       state.fetching = null;
+      stopWaiting();
       setBusy(false);
     }
     render();
@@ -377,13 +378,7 @@ async function stream(ranges, limit, progress, signal) {
   params.set("ranges", ranges.map(([s, e]) => `${s}-${e}`).join(","));
   if (Number.isFinite(limit)) params.set("limit", limit);
   const response = await fetch(`/api/clips/${encodeURIComponent(login)}?${params}`, { signal });
-  if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try {
-      message = (await response.json()).error ?? message;
-    } catch {}
-    throw new Error(message);
-  }
+  if (!response.ok) throw new Error(lib.fetchErrorMessage(response.status));
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   for (;;) {
@@ -464,8 +459,10 @@ async function handle(event, progress) {
     if (stale.length) scheduleRender();
   } else if (event.done) {
     return event.done;
+  } else if (event.waiting !== undefined) {
+    showWaiting(event.waiting, progress);
   } else if (event.error) {
-    throw new Error(event.error);
+    throw new Error(lib.fetchErrorMessage(event.error));
   }
   return null;
 }
@@ -508,6 +505,30 @@ function setBusy(busy, { stoppable = true } = {}) {
 function setStatus(text) {
   $("status").hidden = text === null;
   $("status-text").textContent = text ?? "";
+}
+
+let waitTimer = null;
+
+/**
+ * The server waits `seconds` for the rate limit of Twitch (0: it does
+ * not wait any more): a countdown in the status, until the end of the
+ * wait.
+ */
+function showWaiting(seconds, progress) {
+  stopWaiting();
+  if (seconds === 0) return showProgress(progress);
+  const end = Date.now() + seconds * 1000;
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    setStatus(`Rate-limited by Twitch, waiting... ${left} s`);
+  };
+  tick();
+  waitTimer = setInterval(tick, 1000);
+}
+
+function stopWaiting() {
+  clearInterval(waitTimer);
+  waitTimer = null;
 }
 
 function showProgress(progress) {

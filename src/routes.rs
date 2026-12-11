@@ -4,7 +4,7 @@
 use std::{convert::Infallible, sync::Arc, time::Instant};
 
 use axum::{
-    Json, Router,
+    Router,
     body::Body,
     extract::{Path, Query, Request, State},
     http::{StatusCode, header},
@@ -14,7 +14,6 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Deserialize;
-use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
@@ -117,10 +116,6 @@ struct ClipsQuery {
     limit: Option<usize>,
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 fn parse_ranges(ranges: &str) -> Option<Vec<(i64, i64)>> {
     ranges
         .split(',')
@@ -133,44 +128,55 @@ fn parse_ranges(ranges: &str) -> Option<Vec<(i64, i64)>> {
 }
 
 /// The clips of a streamer, as a stream of [`Event`]s: one JSON object on
-/// each line (NDJSON). The first event is the streamer, the last is
-/// `done` or `error`. The fetch stops when the client goes away.
+/// each line (NDJSON). The stream starts at once, also when the requests
+/// to Twitch wait for the rate limit (`waiting` events). The first other
+/// event is the streamer, the last is `done` or `error` (`404`: no such
+/// streamer). The fetch stops when the client goes away. An error is only
+/// a status: a bad request is an HTTP status without a body, and the
+/// cause of a failure goes into the log.
 async fn clips(
     State(state): State<AppState>,
     Path(login): Path<String>,
     Query(query): Query<ClipsQuery>,
 ) -> Response {
     if !valid_login(&login) {
-        return error(StatusCode::BAD_REQUEST, "Invalid username");
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let ranges = match query.ranges.as_deref().map(parse_ranges) {
         None => vec![(0, i64::MAX)],
         Some(Some(r)) if r.len() <= MAX_RANGES => r,
-        Some(_) => return error(StatusCode::BAD_REQUEST, "Invalid ranges"),
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let user = match state.twitch.user(&login).await {
-        Ok(Some(user)) => user,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "User not found"),
-        Err(e) => {
-            tracing::warn!(error = %e, login, "user lookup failed");
-            return error(StatusCode::BAD_GATEWAY, "Twitch API error");
-        }
-    };
-
-    let first = user.created_at.timestamp().max(CLIPS_EPOCH);
-    let now = Utc::now().timestamp();
-    let ranges: Vec<_> = ranges
-        .into_iter()
-        .map(|(start, end)| (start.max(first), end.min(now)))
-        .filter(|(start, end)| start < end)
-        .collect();
     let limit = query.limit.unwrap_or(state.max_clips).min(state.max_clips);
 
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
+        let twitch = &*state.twitch;
+        let Ok(user) = fetch::report_waits(twitch, &tx, twitch.user(&login)).await else {
+            return;
+        };
+        let user = match user {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                let _ = tx.send(Event::Error(404)).await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, login, "user lookup failed");
+                let _ = tx.send(Event::Error(502)).await;
+                return;
+            }
+        };
+        let first = user.created_at.timestamp().max(CLIPS_EPOCH);
+        let now = Utc::now().timestamp();
+        let ranges: Vec<_> = ranges
+            .into_iter()
+            .map(|(start, end)| (start.max(first), end.min(now)))
+            .filter(|(start, end)| start < end)
+            .collect();
         let id = user.id.clone();
         if tx.send(Event::User(user)).await.is_ok() {
-            let _ = fetch::fetch(&*state.twitch, &id, ranges, limit, &tx).await;
+            let _ = fetch::fetch(twitch, &id, ranges, limit, &tx).await;
         }
     });
     let lines = ReceiverStream::new(rx).map(|event| {

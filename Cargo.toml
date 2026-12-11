@@ -35,3 +35,4 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "local-time
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] } # oneshot requests to the router in tests
 http-body-util = "0.1.5" # the bodies of the responses in tests
+tokio = { version = "1.53.1", features = ["test-util"] } # a paused clock in the tests of the rate limit wait

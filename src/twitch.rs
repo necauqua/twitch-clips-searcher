@@ -321,6 +321,12 @@ impl ClipSource for Twitch {
     async fn game_names(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
         Twitch::game_names(self, ids).await
     }
+
+    fn rate_limit_wait(&self) -> Option<Duration> {
+        let until = (*self.paused_until.lock().expect("not poisoned"))?;
+        Some(until.saturating_duration_since(tokio::time::Instant::now()))
+            .filter(|wait| !wait.is_zero())
+    }
 }
 
 fn rfc3339(unix: i64) -> Result<String> {

@@ -434,6 +434,16 @@ export function clipBytes(clip) {
   return utf8Length(JSON.stringify(clip));
 }
 
+/**
+ * The message of a failed fetch, from its HTTP status (the server does not
+ * send the cause).
+ */
+export function fetchErrorMessage(status) {
+  if (status === 404) return "There is no Twitch user with this name.";
+  if (status === 400) return "The request is not valid.";
+  return `Twitch is not available now (${status}). Try again later.`;
+}
+
 /** A number of bytes for people. */
 export function formatBytes(bytes) {
   const units = ["B", "KB", "MB", "GB"];
