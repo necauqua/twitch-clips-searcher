@@ -9,7 +9,9 @@ https://clips.necauq.ua.
 
 - `src/main.rs` - startup: config, logging (text at a terminal, else JSON
   lines), the server.
-- `src/lib.rs` - `Config`.
+- `src/lib.rs` - `Config`. The optional `CLIPSEARCH_GOATCOUNTER_URL` (the
+  base URL of a GoatCounter site) adds its `count.js` to the `head` of the
+  pages; without it (development, tests) there is no analytics script.
 - `src/twitch.rs` - the Helix client (app access token, 401/429/5xx
   handling, the cache of the game names) and `Clip`, the short form of a
   clip that the clients get and keep. All the clients share the rate limit

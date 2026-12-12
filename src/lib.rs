@@ -17,6 +17,21 @@ pub struct Config {
     /// that wants more sends more requests.
     #[serde(default = "default_max_clips")]
     pub max_clips: usize,
+    /// The base URL of the GoatCounter site of this server, e.g.
+    /// `https://clips.stats.example.com`. Without it, the pages have no
+    /// analytics script.
+    pub goatcounter_url: Option<String>,
+}
+
+impl Config {
+    /// The GoatCounter base URL without a trailing `/`, or `None` when it
+    /// is not set or empty.
+    pub fn goatcounter_url(&self) -> Option<&str> {
+        self.goatcounter_url
+            .as_deref()
+            .map(|url| url.trim().trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+    }
 }
 
 fn default_listen_addr() -> String {

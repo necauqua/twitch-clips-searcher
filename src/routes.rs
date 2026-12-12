@@ -34,6 +34,9 @@ pub struct AppState {
     pub twitch: Arc<Twitch>,
     /// The most clips of one request to `/api/clips`.
     pub max_clips: usize,
+    /// The base URL of the GoatCounter site, without a trailing `/`. Without
+    /// it, the pages have no analytics script.
+    pub goatcounter_url: Option<Arc<str>>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -65,9 +68,10 @@ struct IndexQuery {
 
 /// The start page. The fetch form sends `?user=`, which goes to the page of
 /// that streamer.
-async fn index(Query(query): Query<IndexQuery>) -> Response {
+async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
+    let goatcounter = state.goatcounter_url.as_deref();
     let Some(user) = query.user else {
-        return page::page(None, None).into_response();
+        return page::page(None, None, goatcounter).into_response();
     };
     // also take `@login` and a link to the channel
     let user = user.trim();
@@ -81,17 +85,26 @@ async fn index(Query(query): Query<IndexQuery>) -> Response {
         } else {
             "Invalid username"
         };
-        (StatusCode::BAD_REQUEST, page::page(None, Some(error))).into_response()
+        (
+            StatusCode::BAD_REQUEST,
+            page::page(None, Some(error), goatcounter),
+        )
+            .into_response()
     }
 }
 
 /// The page of a streamer, at its login in lowercase. The client shows its
 /// cached clips and fetches the new ones.
-async fn streamer(Path(login): Path<String>, request: Request) -> Response {
+async fn streamer(
+    State(state): State<AppState>,
+    Path(login): Path<String>,
+    request: Request,
+) -> Response {
+    let goatcounter = state.goatcounter_url.as_deref();
     if !valid_login(&login) {
         return (
             StatusCode::NOT_FOUND,
-            page::page(None, Some("Invalid username")),
+            page::page(None, Some("Invalid username"), goatcounter),
         )
             .into_response();
     }
@@ -104,7 +117,7 @@ async fn streamer(Path(login): Path<String>, request: Request) -> Response {
             .unwrap_or_default();
         return Redirect::permanent(&format!("/{lower}{query}")).into_response();
     }
-    page::page(Some(&login), None).into_response()
+    page::page(Some(&login), None, goatcounter).into_response()
 }
 
 #[derive(Deserialize)]
@@ -224,6 +237,7 @@ mod tests {
         router(AppState {
             twitch: Arc::new(Twitch::new("id".into(), "secret".into()).unwrap()),
             max_clips: 1000,
+            goatcounter_url: None,
         })
     }
 

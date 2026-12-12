@@ -160,8 +160,9 @@ fn minify(css: &str) -> Result<String, String> {
 }
 
 /// The page, for a streamer (its login) or without one. `error` is a
-/// message under the fetch form.
-pub fn page(login: Option<&str>, error: Option<&str>) -> Markup {
+/// message under the fetch form. `goatcounter` is the base URL of the
+/// GoatCounter site; with it, the page has its count script.
+pub fn page(login: Option<&str>, error: Option<&str>, goatcounter: Option<&str>) -> Markup {
     let title = match login {
         Some(login) => format!("{login} - Twitch Clips Searcher"),
         None => "Twitch Clips Searcher".to_owned(),
@@ -184,6 +185,9 @@ pub fn page(login: Option<&str>, error: Option<&str>) -> Markup {
                 link rel="stylesheet" href=(STYLE);
                 script type="importmap" { (PreEscaped(import_map)) }
                 script type="module" src=(APP) {}
+                @if let Some(url) = goatcounter {
+                    script data-goatcounter=(format!("{url}/count")) async src=(format!("{url}/count.js")) {}
+                }
             }
             body data-login=[login] {
                 div .(style) {

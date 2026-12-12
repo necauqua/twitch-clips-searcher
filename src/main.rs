@@ -22,12 +22,14 @@ async fn main() -> Result<()> {
         .from_env()
         .wrap_err("failed to load env config")?;
 
+    let goatcounter_url = config.goatcounter_url().map(Arc::from);
     let state = AppState {
         twitch: Arc::new(Twitch::new(
             config.twitch_client_id,
             config.twitch_client_secret,
         )?),
         max_clips: config.max_clips,
+        goatcounter_url,
     };
 
     let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
