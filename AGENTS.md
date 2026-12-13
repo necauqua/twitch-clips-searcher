@@ -29,8 +29,8 @@ https://clips.necauq.ua.
   it from a CDN), light and dark from the system preference.
 - `src/asset.rs` - the static files at content-addressed paths.
 - `assets/lib.js` - the pure functions of the client: the filters and
-  their compact form in the `f` URL parameter, the title search (words
-  of 3 letters or more, `"phrases"`, `-word`; normalized: no case, no
+  their compact form in the `f` URL parameter, the title search (words,
+  `"phrases"`, `-word`; normalized: no case, no
   accents, NFKD), the `by:`/`in:` tokens and their suggestions, the sort,
   the pages, the time intervals of the cache. The page imports it as
   `lib` (import map). The search and sort keys of a clip are made once,

@@ -684,7 +684,7 @@ fn search() -> Markup {
                 role="combobox" aria-autocomplete="list" aria-expanded="false"
                 aria-controls="suggestions"
                 placeholder="Search titles, by:clipper, in:category" aria-label="Search"
-                title="All the words (3 letters or more) must be in the title. \"a phrase\" must be in it as it is; -word and -\"a phrase\" must not be in it. The case and the accents do not matter. by: adds a clipper, in: adds a category; a clip must have one of the clippers and one of the categories.";
+                title="All the words must be in the title. \"a phrase\" must be in it as it is; -word and -\"a phrase\" must not be in it. The case and the accents do not matter. by: adds a clipper, in: adds a category; a clip must have one of the clippers and one of the categories.";
             ul #suggestions role="listbox" aria-label="Suggestions" hidden {}
         }
     }

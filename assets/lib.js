@@ -170,9 +170,7 @@ export function sortKey(text) {
  * have, and `-words` and `-"phrases"` that it must not have. A quote
  * without its end goes to the end of the text. Normalized (see normalize).
  * A word that starts with "by:" or "in:" is not a term: it is a clipper or
- * a category that the user is typing (see activeToken). A word shorter
- * than MIN_WORD is not a term either, so that the first letters of a word
- * do not filter (a phrase in quotes is always a term).
+ * a category that the user is typing (see activeToken).
  */
 export function parseQuery(text) {
   const include = [];
@@ -182,16 +180,13 @@ export function parseQuery(text) {
     const term = (phrase ?? word).trim();
     // also a lone "-", which is no term
     if (!term || (!minus && term === "-")) continue;
-    if (word !== undefined && (TOKEN_KINDS.test(word) || [...term].length < MIN_WORD)) continue;
+    if (word !== undefined && TOKEN_KINDS.test(word)) continue;
     (minus ? exclude : include).push(term);
   }
   return { include, exclude };
 }
 
 const TOKEN_KINDS = /^(?:by|in):/;
-
-/** The shortest word of the search that filters (see parseQuery). */
-export const MIN_WORD = 3;
 
 /**
  * The "by:" (clipper) or "in:" (category) token of the search text at the

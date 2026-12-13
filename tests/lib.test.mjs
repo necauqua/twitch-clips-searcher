@@ -116,10 +116,10 @@ test("the search terms", () => {
   });
   // a quote without its end goes to the end
   assert.deepEqual(lib.parseQuery('win "big pl'), { include: ["win", "big pl"], exclude: [] });
-  // short words and the by:/in: tokens are no terms; a short phrase is
+  // the by:/in: tokens are no terms; short words are
   assert.deepEqual(lib.parseQuery('fu -ab by:xqc in:just "gg" -"x"'), {
-    include: ["gg"],
-    exclude: ["x"],
+    include: ["fu", "gg"],
+    exclude: ["ab", "x"],
   });
 });
 
