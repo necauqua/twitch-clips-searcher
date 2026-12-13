@@ -28,7 +28,7 @@ const FIRST_LIMIT = 1_000;
 const RENDER_INTERVAL = 250;
 
 /** The time from the last change of a filter input to the render. */
-const FILTER_DELAY = 50;
+const FILTER_DELAY = 100;
 
 const PAGE_SIZE_KEY = "clipsearch:page-size";
 

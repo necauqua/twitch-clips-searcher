@@ -42,7 +42,7 @@ https://clips.necauq.ua.
   It keeps the clips sorted and the clipper/category lists until the
   clips (`state.version`, see `changed()`) or the sort change, so that a
   render only filters (a linear scan). A filter input renders after
-  50 ms. While clips come, the time between renders is at least 4 times
+  100 ms. While clips come, the time between renders is at least 4 times
   the time of the last render.
 - `tests/bench.mjs` - the times of the filter and the sort for many
   clips (`node tests/bench.mjs`).
