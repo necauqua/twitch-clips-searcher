@@ -580,13 +580,40 @@ fn sort_bar() -> Markup {
             background: var(--primary);
             color: var(--on-primary);
         }
-        // the links on one line
+        // the links in two lines of three, as wide as the screen
         @media (max-width: 575.98px) {
+            flex: 1 1 100%;
+
             .label {
                 display: none;
             }
             .group {
-                flex-wrap: nowrap;
+                display: grid;
+                flex: 1 1 auto;
+                grid-template-columns: repeat(3, 1fr);
+            }
+            a {
+                margin: -1px 0 0 -1px;
+                border-radius: 0;
+                text-align: center;
+            }
+            a:nth-child(3n + 1) {
+                margin-left: 0;
+            }
+            a:nth-child(-n + 3) {
+                margin-top: 0;
+            }
+            a:nth-child(1) {
+                border-radius: var(--radius-sm) 0 0 0;
+            }
+            a:nth-child(3) {
+                border-radius: 0 var(--radius-sm) 0 0;
+            }
+            a:nth-child(4) {
+                border-radius: 0 0 0 var(--radius-sm);
+            }
+            a:nth-child(6) {
+                border-radius: 0 0 var(--radius-sm) 0;
             }
         }
     };
