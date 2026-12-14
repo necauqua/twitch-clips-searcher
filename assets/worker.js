@@ -129,6 +129,33 @@ function sortedClips(f) {
   return state.clips.sorted(`${sort}${desc}`, lib.clipComparator(f, state.games));
 }
 
+/**
+ * The last results of baseClips, newest first: one for the view and one
+ * for the suggestions (their filters do not have the clippers or the
+ * categories of the suggested kind).
+ */
+let baseResults = [];
+const BASE_RESULTS = 2;
+
+/**
+ * The clips of the sort of the filters that pass the filters other than
+ * the title search (lib.baseFilter), in that order. A result stays until
+ * the clips, the sort or these filters change, so that a change of the
+ * title search examines only these clips.
+ */
+function baseClips(f) {
+  const list = sortedClips(f);
+  const key = lib.baseFilterKey(f);
+  let result = baseResults.find((r) => r.list === list && r.key === key);
+  if (!result) {
+    const test = lib.baseFilter(f);
+    result = { list, key, clips: test ? list.filter(test) : list };
+  }
+  baseResults = [result, ...baseResults.filter((r) => r !== result && r.list === list)];
+  baseResults.length = Math.min(baseResults.length, BASE_RESULTS);
+  return result.clips;
+}
+
 /** The clips whose keys prepareKeys did not make yet. */
 let keysQueue = [];
 let keysTimer = null;
@@ -680,14 +707,16 @@ function sendView() {
     sentSeq = seq;
     return post({ type: "view", seq, partial: false, streamer: null, time: 0 });
   }
-  const list = sortedClips(f);
+  const total = state.clips.size;
+  const base = baseClips(f);
   // only for new filters, not again while clips come
   const early = (clips, next) => {
-    if (seq !== sentSeq && list.length - next > EARLY_REST) {
+    if (seq !== sentSeq && base.length - next > EARLY_REST) {
       post({ type: "view", seq, partial: true, clips: clips.map(forPage) });
     }
   };
-  const { clips, shown, page, last } = lib.pageOf(list, f, pageSize, early);
+  const test = lib.titleFilter(f) ?? (() => true);
+  const { clips, shown, page, last } = lib.pageOf(base, f, pageSize, early, test);
   renderTime = performance.now() - started;
   post({
     type: "view",
@@ -695,7 +724,7 @@ function sendView() {
     partial: false,
     time: renderTime,
     streamer,
-    total: list.length,
+    total,
     shown,
     page,
     last,
@@ -758,9 +787,9 @@ const methods = {
   suggest({ kind, filters, query, taken }) {
     const key = `${state.version} ${kind} ${lib.encodeFilters(filters)}`;
     if (suggestionCache.key !== key) {
-      const test = lib.clipFilter(filters);
-      const clips = [];
-      for (const c of state.clips.values()) if (test(c)) clips.push(c);
+      const test = lib.titleFilter(filters);
+      const base = baseClips(filters);
+      const clips = test ? base.filter(test) : base;
       suggestionCache.entries = lib.suggestionEntries(clips, KINDS[kind].id, KINDS[kind].name);
       suggestionCache.key = key;
     }

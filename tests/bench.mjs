@@ -31,6 +31,11 @@ for (const n of [10_000, 50_000, 200_000]) {
   time("filter: title 'pog -fail \"chat moment\"'", () =>
     lib.applyFilters(all, f({ title: 'pog -fail "chat moment"' })),
   );
+  // the worker keeps the result of the base filter while only the title changes
+  const narrow = f({ vmin: "95000", title: "omegalul" });
+  time("filter: base views >= 95000", () => all.filter(lib.baseFilter(narrow)));
+  const base = all.filter(lib.baseFilter(narrow));
+  time("filter: title 'omegalul' of that base", () => base.filter(lib.titleFilter(narrow)));
   const shuffled = [...all].sort((a, b) => (a.views * 31 + a.duration) % 97 - (b.views * 31 + b.duration) % 97);
   time("sort: date (mixed order)", () => lib.sortClips([...shuffled], f({}), new Map()));
   time("sort: date (default)", () => lib.sortClips([...all], f({}), new Map()));

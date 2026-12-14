@@ -45,6 +45,12 @@ https://clips.necauq.ua.
   sort, the filter and the suggestions. It keeps the clips sorted by the
   current sort (`lib.ClipList`): new and deleted clips change the sorted
   list with one merge (`lib.updateSorted`), a new sort sorts again. It
+  filters in two passes: first the filters other than the title search
+  (`lib.baseFilter`: date, duration, views, categories, clippers), then
+  the title search (`lib.titleFilter`) on the clips that passed. It keeps
+  the result of the first pass (`baseClips`; one for the view and one for
+  the suggestions) until the clips, the sort or those filters change, so
+  that a change of the search text examines only those clips. It
   makes the search/sort keys of new clips in small steps. The page sends
   the filters (`view` messages with a `seq`); the worker answers only the
   newest (after the start has read the first clips from the cache), and

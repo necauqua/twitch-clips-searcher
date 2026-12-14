@@ -312,16 +312,50 @@ export function applyFilters(clips, f) {
 
 /** The function that tells if a clip passes the filters. */
 export function clipFilter(f) {
-  const from = localToUnix(f.from);
-  const to = localToUnix(f.to);
-  const dmin = number(f.dmin);
-  const dmax = number(f.dmax);
-  const vmin = number(f.vmin);
-  const vmax = number(f.vmax);
-  const query = parseQuery(f.title);
-  const search = query.include.length > 0 || query.exclude.length > 0;
-  const categories = new Set(f.categories);
-  const clippers = new Set(f.clippers);
+  const base = baseFilter(f);
+  const title = titleFilter(f);
+  if (!base) return title ?? (() => true);
+  if (!title) return base;
+  return (c) => base(c) && title(c);
+}
+
+/**
+ * The values of the filters other than the title search: the bounds as
+ * numbers (null: no bound), and the categories and the clippers as sets.
+ */
+function baseBounds(f) {
+  return {
+    from: localToUnix(f.from),
+    to: localToUnix(f.to),
+    dmin: number(f.dmin),
+    dmax: number(f.dmax),
+    vmin: number(f.vmin),
+    vmax: number(f.vmax),
+    categories: new Set(f.categories),
+    clippers: new Set(f.clippers),
+  };
+}
+
+/**
+ * A key of the filters other than the title search: equal for filters
+ * that let the same clips pass these filters.
+ */
+export function baseFilterKey(f) {
+  const { categories, clippers, ...bounds } = baseBounds(f);
+  return JSON.stringify([Object.values(bounds), [...categories].sort(), [...clippers].sort()]);
+}
+
+/**
+ * The function that tells if a clip passes the filters other than the
+ * title search (date, duration, views, categories, clippers), or null
+ * when they have no effect. These are the first pass of the filters, so
+ * that the title search (titleFilter) examines only the clips that pass
+ * them.
+ */
+export function baseFilter(f) {
+  const { from, to, dmin, dmax, vmin, vmax, categories, clippers } = baseBounds(f);
+  const none = [from, to, dmin, dmax, vmin, vmax].every((bound) => bound === null);
+  if (none && categories.size === 0 && clippers.size === 0) return null;
   return (c) =>
     (categories.size === 0 || categories.has(c.game)) &&
     (clippers.size === 0 || clippers.has(c.creator_id)) &&
@@ -330,8 +364,17 @@ export function clipFilter(f) {
     (dmin === null || c.duration >= dmin) &&
     (dmax === null || c.duration <= dmax) &&
     (vmin === null || c.views >= vmin) &&
-    (vmax === null || c.views <= vmax) &&
-    (!search || matchesQuery(titleKey(c), query));
+    (vmax === null || c.views <= vmax);
+}
+
+/**
+ * The function that tells if a clip passes the title search, or null when
+ * it has no effect.
+ */
+export function titleFilter(f) {
+  const query = parseQuery(f.title);
+  if (query.include.length === 0 && query.exclude.length === 0) return null;
+  return (c) => matchesQuery(titleKey(c), query);
 }
 
 /**
@@ -340,10 +383,10 @@ export function clipFilter(f) {
  * clips that pass, `page` is the page of the filters but not before the
  * first or after the last page, and `last` is the last page. `early` (optional) gets the
  * clips of the page and the index in `clips` after the last of them,
- * before the end of the scan.
+ * before the end of the scan. `test` (optional) is the filter function,
+ * when `clips` already passed some of the filters.
  */
-export function pageOf(clips, f, size, early = null) {
-  const test = clipFilter(f);
+export function pageOf(clips, f, size, early = null, test = clipFilter(f)) {
   const wanted = Math.max(1, f.page);
   let start = (wanted - 1) * size;
   let found = [];
@@ -362,7 +405,7 @@ export function pageOf(clips, f, size, early = null) {
   if (page !== wanted) {
     // the page is after the last page: the clips of the last page
     start = (page - 1) * size;
-    found = applyFilters(clips, f).slice(start, start + size);
+    found = clips.filter(test).slice(start, start + size);
   }
   return { clips: found, shown, page, last };
 }

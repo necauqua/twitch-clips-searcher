@@ -92,6 +92,32 @@ test("the filters select clips", () => {
   assert.deepEqual(ids({ dmax: "10" }), ["c"]);
 });
 
+test("the base filter and the title filter together are the filters", () => {
+  const clips = [
+    clip("a", { title: "funny", views: 5 }),
+    clip("b", { title: "funny", views: 500, game: "2" }),
+    clip("c", { title: "sad", views: 500, game: "2" }),
+    clip("d", { title: "funny", views: 500, creator_id: "8" }),
+  ];
+  const f = { ...lib.defaultFilters(), title: "funny", vmin: "100", categories: ["2"] };
+  const base = clips.filter(lib.baseFilter(f));
+  assert.deepEqual(base.map((c) => c.id), ["b", "c"]);
+  assert.deepEqual(base.filter(lib.titleFilter(f)).map((c) => c.id), ["b"]);
+  assert.deepEqual(lib.applyFilters(clips, f).map((c) => c.id), ["b"]);
+  // no effect: no function
+  assert.equal(lib.baseFilter({ ...lib.defaultFilters(), title: "funny" }), null);
+  assert.equal(lib.titleFilter({ ...lib.defaultFilters(), title: "  ", vmin: "1" }), null);
+});
+
+test("the base filter key ignores the title, the sort, the page and the order of ids", () => {
+  const key = (changes) => lib.baseFilterKey({ ...lib.defaultFilters(), ...changes });
+  assert.equal(key({ vmin: "100" }), key({ vmin: "0100", title: "x", sort: "v", page: 3 }));
+  assert.equal(key({ clippers: ["1", "2"] }), key({ clippers: ["2", "1"] }));
+  assert.notEqual(key({ vmin: "100" }), key({ vmax: "100" }));
+  assert.notEqual(key({ categories: ["1"] }), key({ clippers: ["1"] }));
+  assert.notEqual(key({}), key({ categories: [""] }));
+});
+
 test("the search text is normalized", () => {
   assert.equal(lib.normalize("Pokémon CAFÉ"), "pokemon cafe");
   assert.equal(lib.normalize("ｆｕｎｎｙ"), "funny");
