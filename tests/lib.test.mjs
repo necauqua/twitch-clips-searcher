@@ -244,6 +244,133 @@ test("the sort", () => {
   assert.deepEqual(ids("t", true), ["c", "b", "a"]);
 });
 
+test("a sorted list takes new clips and loses old ones like a new sort", () => {
+  const make = (n, from) =>
+    Array.from({ length: n }, (_, i) =>
+      clip(String(from + i), { views: ((from + i) * 37) % 11, title: `t ${(from + i) % 13}` }),
+    );
+  const old = make(60, 0);
+  const added = make(25, 100);
+  for (const [sort, desc] of [["v", true], ["v", false], ["t", false], [null, false]]) {
+    const compare = lib.clipComparator({ ...lib.defaultFilters(), sort, desc }, new Map());
+    const sorted = [...old].sort(compare);
+    const removed = new Set([old[3], old[17], added[5]]);
+    const result = lib.updateSorted(sorted, added, removed, compare);
+    const expected = [...old, ...added].filter((c) => !removed.has(c)).sort(compare);
+    assert.deepEqual(result.map((c) => c.id), expected.map((c) => c.id), `${sort} ${desc}`);
+    // a new list, the old one is the same
+    assert.notEqual(lib.updateSorted(sorted, [], new Set(), compare), sorted);
+    assert.equal(sorted.length, old.length);
+  }
+});
+
+test("a clip list keeps its sorted list like a new sort", () => {
+  const compare = lib.clipComparator({ ...lib.defaultFilters(), sort: "v", desc: true }, new Map());
+  const list = new lib.ClipList();
+  const ids = () => list.sorted("v", compare).map((c) => `${c.id}:${c.views}`);
+  list.add([clip("a", { views: 1 }), clip("b", { views: 5 }), clip("c", { views: 3 })]);
+  assert.deepEqual(ids(), ["b:5", "c:3", "a:1"]);
+  // replaced twice and added then deleted before one sorted list
+  list.add([clip("a", { views: 4 })]);
+  list.add([clip("a", { views: 9 })]);
+  list.add([clip("d", { views: 2 })]);
+  list.delete(["d", "c", "nothing"]);
+  assert.deepEqual(ids(), ["a:9", "b:5"]);
+  assert.equal(list.size, 2);
+  assert.equal(list.get("a").views, 9);
+  // a deleted clip that comes again
+  list.add([clip("c", { views: 6 })]);
+  assert.deepEqual(ids(), ["a:9", "c:6", "b:5"]);
+  // the same object again, and deleted and added again before one sorted list
+  const b = list.get("b");
+  list.add([b]);
+  list.delete(["b"]);
+  list.add([b]);
+  const f = clip("f", { views: 1 });
+  list.add([f]);
+  list.delete(["f"]);
+  list.add([f]);
+  assert.deepEqual(ids(), ["a:9", "c:6", "b:5", "f:1"]);
+  assert.equal(list.size, 4);
+  // the resort test gets the name of the sort
+  const names = [];
+  list.resort((key) => names.push(key) && false);
+  assert.deepEqual(names, ["v"]);
+  // equal clips keep their order when one of them is replaced
+  list.add([clip("b", { views: 6 })]);
+  assert.deepEqual(ids(), ["a:9", "b:6", "c:6", "f:1"]);
+  list.resort();
+  assert.deepEqual(ids(), ["a:9", "b:6", "c:6", "f:1"]);
+  list.delete(["f"]);
+  // another sort, and a sort again after its keys changed
+  const games = new Map([["1", "B"], ["2", "A"]]);
+  list.add([clip("e", { game: "2" })]);
+  const byGame = () =>
+    list.sorted("g", lib.clipComparator({ ...lib.defaultFilters(), sort: "g" }, games)).map((c) => c.id);
+  assert.deepEqual(byGame(), ["e", "a", "b", "c"]);
+  games.set("2", "C");
+  list.resort();
+  assert.deepEqual(byGame(), ["a", "b", "c", "e"]);
+});
+
+test("a page of the filtered clips", () => {
+  const clips = Array.from({ length: 30 }, (_, i) => clip(String(i), { views: i }));
+  const f = (changes) => ({ ...lib.defaultFilters(), vmin: "5", ...changes });
+  const ids = (r) => r.clips.map((c) => c.id);
+  const second = lib.pageOf(clips, f({ page: 2 }), 10);
+  assert.deepEqual(ids(second), ["15", "16", "17", "18", "19", "20", "21", "22", "23", "24"]);
+  assert.deepEqual([second.shown, second.page, second.last], [25, 2, 3]);
+  // before the first page: the first page
+  const before = lib.pageOf(clips, f({ page: 0 }), 10);
+  assert.deepEqual([before.clips[0].id, before.page], ["5", 1]);
+  // after the last page: the last page
+  const after = lib.pageOf(clips, f({ page: 9 }), 10);
+  assert.deepEqual(ids(after), ["25", "26", "27", "28", "29"]);
+  assert.deepEqual([after.page, after.last], [3, 3]);
+  // the clips of the page before the end of the scan
+  const early = [];
+  lib.pageOf(clips, f({}), 10, (found, next) => early.push([found.map((c) => c.id), next]));
+  assert.deepEqual(early, [[["5", "6", "7", "8", "9", "10", "11", "12", "13", "14"], 15]]);
+  early.length = 0;
+  lib.pageOf(clips, f({ page: 2 }), 10, (found, next) => early.push([found[0].id, next]));
+  assert.deepEqual(early, [["15", 25]]);
+  // no early clips for a page that is not full
+  early.length = 0;
+  lib.pageOf(clips, f({ page: 3 }), 10, () => early.push(true));
+  assert.deepEqual(early, []);
+  // no clips: one empty page
+  const none = lib.pageOf(clips, f({ vmin: "100" }), 10);
+  assert.deepEqual([none.clips, none.shown, none.page, none.last], [[], 0, 1, 1]);
+});
+
+test("prepared keys sort and search like keys made at once", () => {
+  const titles = ["Clip 10", "clip 2", "Élan", "banana"];
+  const fresh = () => titles.map((title, i) => clip(String(i), { title, creator_name: titles[3 - i] }));
+  const prepared = fresh();
+  prepared.forEach(lib.prepareKeys);
+  for (const sort of ["t", "c"]) {
+    const f = { ...lib.defaultFilters(), sort };
+    const ids = (clips) => lib.sortClips(clips, f, new Map()).map((c) => c.id);
+    assert.deepEqual(ids([...prepared]), ids(fresh()));
+  }
+  assert.deepEqual(lib.applyFilters(prepared, { ...lib.defaultFilters(), title: "elan" }).map((c) => c.id), ["2"]);
+  // the keys were made before: a later change of the title does not change them
+  const later = fresh();
+  later.forEach(lib.prepareKeys);
+  later[3].title = "zzz";
+  const f = { ...lib.defaultFilters(), sort: "t" };
+  assert.deepEqual(lib.sortClips(later, f, new Map()).map((c) => c.id), ["3", "1", "0", "2"]);
+  assert.deepEqual(lib.applyFilters(later, { ...lib.defaultFilters(), title: "banana" }).map((c) => c.id), ["3"]);
+});
+
+test("equal clips sort by id in the two directions", () => {
+  const clips = ["d", "a", "c", "b"].map((id) => clip(id, { views: 5, title: "Same" }));
+  for (const [sort, desc] of [["v", true], ["v", false], ["t", false], ["t", true]]) {
+    const ids = lib.sortClips([...clips], { ...lib.defaultFilters(), sort, desc }, new Map()).map((c) => c.id);
+    assert.deepEqual(ids, ["a", "b", "c", "d"], `${sort} ${desc}`);
+  }
+});
+
 test("a click on a sort header", () => {
   const f = (sort, desc) => ({ ...lib.defaultFilters(), sort, desc });
   // the date is the default sort: a click gives the oldest first

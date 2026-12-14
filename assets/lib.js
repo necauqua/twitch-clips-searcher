@@ -1,6 +1,7 @@
-// The pure functions of the client: the filters and their compact form in
-// the URL, the sort, the pages, and the time ranges of the cache. No DOM, so
-// that node can test them (tests/lib.test.mjs).
+// The functions of the client without the DOM, IndexedDB or messages: the
+// filters and their compact form in the URL, the search, the sort and the
+// sorted list of the clips (ClipList), the pages, and the time ranges of the
+// cache. Node tests them (tests/lib.test.mjs).
 
 /** The choices of the number of clips on one page; the first is the default. */
 export const PAGE_SIZES = [10, 25, 50, 100];
@@ -157,12 +158,38 @@ export function titleKey(clip) {
   return (clip[TITLE_SEARCH] ??= normalize(clip.title));
 }
 
+const padNumbers = (text) => text.replace(/\d+/g, (digits) => digits.padStart(12, "0"));
+
 /**
  * The key of a text for the text sorts: normalized, with each number
  * padded with zeros, so that "clip 2" comes before "clip 10".
  */
 export function sortKey(text) {
-  return normalize(text).replace(/\d+/g, (digits) => digits.padStart(12, "0"));
+  return padNumbers(normalize(text));
+}
+
+const titleSortKey = (clip) => (clip[TITLE_SORT] ??= padNumbers(titleKey(clip)));
+
+/** The sort keys of the clipper names, by name (many clips have the same clipper). */
+const clipperKeys = new Map();
+
+function clipperSortKey(clip) {
+  let key = clip[CLIPPER_SORT];
+  if (key === undefined) {
+    key = clipperKeys.get(clip.creator_name);
+    if (key === undefined) clipperKeys.set(clip.creator_name, (key = sortKey(clip.creator_name)));
+    clip[CLIPPER_SORT] = key;
+  }
+  return key;
+}
+
+/**
+ * Makes the search and sort keys of a clip, so that the first search or
+ * sort does not make them for all the clips.
+ */
+export function prepareKeys(clip) {
+  titleSortKey(clip);
+  clipperSortKey(clip);
 }
 
 /**
@@ -280,6 +307,11 @@ export function matchesQuery(key, { include, exclude }) {
 
 /** The clips that pass the filters, in the same order. */
 export function applyFilters(clips, f) {
+  return clips.filter(clipFilter(f));
+}
+
+/** The function that tells if a clip passes the filters. */
+export function clipFilter(f) {
   const from = localToUnix(f.from);
   const to = localToUnix(f.to);
   const dmin = number(f.dmin);
@@ -290,18 +322,49 @@ export function applyFilters(clips, f) {
   const search = query.include.length > 0 || query.exclude.length > 0;
   const categories = new Set(f.categories);
   const clippers = new Set(f.clippers);
-  return clips.filter(
-    (c) =>
-      (categories.size === 0 || categories.has(c.game)) &&
-      (clippers.size === 0 || clippers.has(c.creator_id)) &&
-      (from === null || c.created >= from) &&
-      (to === null || c.created <= to) &&
-      (dmin === null || c.duration >= dmin) &&
-      (dmax === null || c.duration <= dmax) &&
-      (vmin === null || c.views >= vmin) &&
-      (vmax === null || c.views <= vmax) &&
-      (!search || matchesQuery(titleKey(c), query)),
-  );
+  return (c) =>
+    (categories.size === 0 || categories.has(c.game)) &&
+    (clippers.size === 0 || clippers.has(c.creator_id)) &&
+    (from === null || c.created >= from) &&
+    (to === null || c.created <= to) &&
+    (dmin === null || c.duration >= dmin) &&
+    (dmax === null || c.duration <= dmax) &&
+    (vmin === null || c.views >= vmin) &&
+    (vmax === null || c.views <= vmax) &&
+    (!search || matchesQuery(titleKey(c), query));
+}
+
+/**
+ * The clips of one page of the clips that pass the filters, in the order of
+ * `clips`: {clips, shown, page, last}, where `shown` is the number of the
+ * clips that pass, `page` is the page of the filters but not before the
+ * first or after the last page, and `last` is the last page. `early` (optional) gets the
+ * clips of the page and the index in `clips` after the last of them,
+ * before the end of the scan.
+ */
+export function pageOf(clips, f, size, early = null) {
+  const test = clipFilter(f);
+  const wanted = Math.max(1, f.page);
+  let start = (wanted - 1) * size;
+  let found = [];
+  let shown = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
+    if (!test(c)) continue;
+    if (shown >= start && shown < start + size) {
+      found.push(c);
+      if (found.length === size) early?.(found, i + 1);
+    }
+    shown++;
+  }
+  const last = lastPage(shown, size);
+  const page = Math.min(wanted, last);
+  if (page !== wanted) {
+    // the page is after the last page: the clips of the last page
+    start = (page - 1) * size;
+    found = applyFilters(clips, f).slice(start, start + size);
+  }
+  return { clips: found, shown, page, last };
 }
 
 /** The sort of the filters: without a key, by date, newest first. */
@@ -333,6 +396,14 @@ export const compareText = collator.compare;
  * to their names.
  */
 export function sortClips(clips, f, games) {
+  return clips.sort(clipComparator(f, games));
+}
+
+/**
+ * The compare function of the sort of the filters (see effectiveSort).
+ * `games` maps the game ids to their names.
+ */
+export function clipComparator(f, games) {
   const { sort, desc } = effectiveSort(f);
   const text = (get) => (a, b) => get(a).localeCompare(get(b));
   const num = (get) => (a, b) => get(a) - get(b);
@@ -343,15 +414,111 @@ export function sortClips(clips, f, games) {
     return key;
   };
   const compare = {
-    t: text((c) => (c[TITLE_SORT] ??= sortKey(c.title))),
+    t: text(titleSortKey),
     d: num((c) => c.duration),
     v: num((c) => c.views),
     g: text((c) => gameKey(c.game)),
-    c: text((c) => (c[CLIPPER_SORT] ??= sortKey(c.creator_name))),
+    c: text(clipperSortKey),
     a: num((c) => c.created),
   };
-  const cmp = compare[sort];
-  return clips.sort(desc ? (a, b) => cmp(b, a) : cmp);
+  const by = compare[sort];
+  const directed = desc ? (a, b) => by(b, a) : by;
+  // the id orders equal clips (in the two directions), so that each sort
+  // of the same clips gives the same order (also a merge, see updateSorted)
+  return (a, b) => directed(a, b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/**
+ * The clips of a streamer by id, and the clips sorted by one sort. A new
+ * sort sorts all the clips; else the clips that came and went since the
+ * last call of `sorted` change the sorted list with one merge (see
+ * updateSorted).
+ */
+export class ClipList {
+  #byId = new Map();
+  #key = null;
+  #list = [];
+  #added = [];
+  #removed = new Set();
+
+  get size() {
+    return this.#byId.size;
+  }
+
+  get(id) {
+    return this.#byId.get(id);
+  }
+
+  values() {
+    return this.#byId.values();
+  }
+
+  /** Adds clips; a clip with the id of another one replaces it. */
+  add(clips) {
+    for (const clip of clips) {
+      const old = this.#byId.get(clip.id);
+      if (old === clip) continue;
+      if (old) this.#removed.add(old);
+      this.#byId.set(clip.id, clip);
+      // a deleted clip that comes again is still in the sorted or the added clips
+      if (!this.#removed.delete(clip)) this.#added.push(clip);
+    }
+  }
+
+  /** Removes the clips with these ids. */
+  delete(ids) {
+    for (const id of ids) {
+      const old = this.#byId.get(id);
+      if (!old) continue;
+      this.#removed.add(old);
+      this.#byId.delete(id);
+    }
+  }
+
+  /**
+   * The next call of `sorted` sorts all the clips (the keys of the sort
+   * changed), when `test` (if given) gives true for the name of the sort.
+   */
+  resort(test = () => true) {
+    if (this.#key !== null && test(this.#key)) this.#key = null;
+  }
+
+  /** All the clips, sorted by `compare`; `key` is the name of the sort. */
+  sorted(key, compare) {
+    if (this.#key !== key) {
+      this.#list = [...this.#byId.values()].sort(compare);
+      this.#key = key;
+    } else if (this.#added.length || this.#removed.size) {
+      this.#list = updateSorted(this.#list, this.#added, this.#removed, compare);
+    } else {
+      return this.#list;
+    }
+    this.#added = [];
+    this.#removed = new Set();
+    return this.#list;
+  }
+}
+
+/**
+ * The clips of `sorted` (sorted by `compare`) without the clips in the
+ * set `removed` and with the clips of `added`, sorted: one sort of the
+ * added clips and one merge, not a sort of all the clips. Of equal clips,
+ * the clips of `sorted` come first. It does not change `sorted`.
+ */
+export function updateSorted(sorted, added, removed, compare) {
+  const kept = removed.size ? sorted.filter((c) => !removed.has(c)) : sorted;
+  const extra = (removed.size ? added.filter((c) => !removed.has(c)) : [...added]).sort(compare);
+  if (extra.length === 0) return kept === sorted ? [...sorted] : kept;
+  const out = new Array(kept.length + extra.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < kept.length && j < extra.length) {
+    out[k++] = compare(extra[j], kept[i]) < 0 ? extra[j++] : kept[i++];
+  }
+  while (i < kept.length) out[k++] = kept[i++];
+  while (j < extra.length) out[k++] = extra[j++];
+  return out;
 }
 
 /** The number of the last page for this many clips (at least 1). */

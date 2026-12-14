@@ -26,24 +26,39 @@ https://clips.necauq.ua.
   `/api/clips/{login}` (the NDJSON stream), `/health`, the assets.
 - `src/page.rs` - the page (maud) and the CSS (`GLOBAL_CSS` and the
   `css!` blocks of pinkie). The look copies Bootstrap 5 (the original used
-  it from a CDN), light and dark from the system preference.
+  it from a CDN), light and dark from the system preference. A worker
+  does not use the import map of the page, so `WORKER` puts the path of
+  `lib.js` into the `import` of `worker.js`; the page gets the worker
+  path from its import map (`import.meta.resolve`).
 - `src/asset.rs` - the static files at content-addressed paths.
-- `assets/lib.js` - the pure functions of the client: the filters and
-  their compact form in the `f` URL parameter, the title search (words,
-  `"phrases"`, `-word`; normalized: no case, no
-  accents, NFKD), the `by:`/`in:` tokens and their suggestions, the sort,
-  the pages, the time intervals of the cache. The page imports it as
-  `lib` (import map). The search and sort keys of a clip are made once,
-  in properties with symbol keys (faster than a `WeakMap`; IndexedDB
-  does not keep them).
-- `assets/app.js` - the client: IndexedDB, the fetch, the clip cards, the
-  search box with its pills (`by:` clippers, `in:` categories; several of
-  each kind: a clip must have one of them), the player and cache dialogs.
-  It keeps the clips sorted and the clipper/category lists until the
-  clips (`state.version`, see `changed()`) or the sort change, so that a
-  render only filters (a linear scan). A filter input renders after
-  100 ms. While clips come, the time between renders is at least 4 times
-  the time of the last render.
+- `assets/lib.js` - the functions of the client without the DOM,
+  IndexedDB or messages: the filters and their compact form in the `f`
+  URL parameter, the title search (words, `"phrases"`, `-word`;
+  normalized: no case, no accents, NFKD), the `by:`/`in:` tokens and
+  their suggestions, the sort (equal clips by id), `ClipList` (the clips
+  and their sorted list), the pages, the time intervals of the cache.
+  The page and the worker import it as `lib`. The search and sort keys
+  of a clip are made once, in properties with symbol keys (faster than a
+  `WeakMap`; IndexedDB does not keep them).
+- `assets/worker.js` - the data side of the client, in a module worker,
+  so that the page does not stop on a slow PC: IndexedDB, the fetch, the
+  sort, the filter and the suggestions. It keeps the clips sorted by the
+  current sort (`lib.ClipList`): new and deleted clips change the sorted
+  list with one merge (`lib.updateSorted`), a new sort sorts again. It
+  makes the search/sort keys of new clips in small steps. The page sends
+  the filters (`view` messages with a `seq`); the worker answers only the
+  newest (after the start has read the first clips from the cache), and
+  sends a view again when the clips change (while clips come, at least
+  250 ms and 4 times the time of the last view between two views). The
+  first view for new filters sends the clips of its page early (a
+  `partial` view) when much of the list is left to filter. The other functions are `call` messages (`methods`).
+- `assets/app.js` - the page side: the clip cards, the search box with
+  its pills (`by:` clippers, `in:` categories; several of each kind: a
+  clip must have one of them), the player and cache dialogs, the status.
+  It shows only the view of its newest filters; while a view waits (also
+  during the input delay), `#cards` has `aria-busy`, and after 150 ms it dims and the spinner
+  after the sort links shows. A filter input sends the filters after
+  100 ms. Enter or Tab before the suggestions came accepts the first.
 - `tests/bench.mjs` - the times of the filter and the sort for many
   clips (`node tests/bench.mjs`).
 - `tests/lib.test.mjs` - the tests of `lib.js` (`node --test`).
@@ -73,7 +88,7 @@ https://clips.necauq.ua.
   limit, the client asks again for the rest.
 - IndexedDB `clipsearch`: `streamers` (with `coverage`, the time
   intervals of which the cache has all the clips), `clips` (index
-  `broadcaster`), `games`. At a `covered` event, the client deletes the
+  `broadcaster_created`), `games`. At a `covered` event, the client deletes the
   cached clips of that window that did not come again (Twitch deleted
   them), and adds the window to `coverage`.
 - Each streamer record has `count` and `bytes` (the JSON of its clips in
@@ -105,7 +120,13 @@ https://clips.necauq.ua.
   new one gets version 1 and the full schema). A change of the schema
   after the release needs a version and an upgrade.
 - Browser checks (puppeteer-core, scripts in the untracked `local/`) run
-  in the sandbox against the debug server. Chromium needs
+  in the sandbox against the debug server. Request interception catches
+  the fetches of the worker (Chromium and Firefox); `page.workers()`
+  reaches the worker (Chromium only). Wait for `#cards` without
+  `aria-busy` before a read or a click of the list, and for
+  `#suggestions` without `aria-busy` (the worker makes the suggestions)
+  before a read of the suggestions or a key for them. CPU throttling
+  (`Emulation.setCPUThrottlingRate`) does not apply to workers. Chromium needs
   `FONTCONFIG_FILE` (a fonts.conf with DejaVu), else it crashes on the
   first text of its own UI. Firefox (`browser: "firefox"`) needs a
   writable `HOME` and `MOZ_DISABLE_CONTENT_SANDBOX=1`
@@ -113,7 +134,7 @@ https://clips.necauq.ua.
   `MOZ_DISABLE_GMP_SANDBOX` too), else its content processes crash.
 - IndexedDB reads stay small: Firefox refuses a result larger than about
   246 MB ("The serialized value is too large"), so the clips of a
-  streamer come in batches (`cachedClips`), newest first: a small first
+  streamer come in batches (`loadStreamer` in `worker.js`), newest first: a small first
   batch shows soon, and the default sort does not move it.
 - Deploy: `just deploy` builds the image with podman, loads it into docker
   on the SSH host in `CLIPSEARCH_DEPLOY_HOST` (in `.env`; the image before

@@ -1,34 +1,19 @@
-// The client: it keeps the clips of each streamer in IndexedDB, fetches the
-// clips that the cache does not have from /api/clips (a stream of events,
-// one JSON object on each line), and renders the clip cards.
-//
-// IndexedDB ("clipsearch"):
-// - streamers: {id, login, display_name, created, coverage, fetched, count,
-//   bytes}, where coverage is the sorted list of [start, end] (Unix seconds)
-//   of which the cache has all the clips (see lib.addInterval), and count
-//   and bytes are the number and the approximate size of its cached clips
-//   (see lib.clipBytes; undefined when unknown, see recount).
-// - clips: the clips of /api/clips, with their `broadcaster` id; index
-//   "broadcaster_created" ([broadcaster, created, id]: the clips of a
-//   streamer, by time; see streamerRange and cachedClips).
-// - games: the names of the games (categories), by id.
+// The page of the client: the forms, the clip cards, the search box with
+// its pills, and the player and cache dialogs. The data (the cache in
+// IndexedDB, the fetch, the sort and the filter) is in a worker (see
+// worker.js), so that the page does not stop while it works: the page
+// sends it the filters, and it sends back the clips of the page.
 
 import * as lib from "lib";
 
-/**
- * The most clips of the first fetch of a streamer, so that it is fast;
- * "Load all clips" gets the rest. The other fetches have no limit.
- */
-const FIRST_LIMIT = 1_000;
-
-/**
- * The shortest time between two renders while clips come. A slow render
- * (many clips) makes the time longer, see scheduleRender.
- */
-const RENDER_INTERVAL = 250;
-
-/** The time from the last change of a filter input to the render. */
+/** The time from the last change of a filter input to the new view. */
 const FILTER_DELAY = 100;
+
+/**
+ * The time from a change of the filters to the dim cards and the spinner,
+ * when the view for them did not come yet.
+ */
+const STALE_DELAY = 150;
 
 const PAGE_SIZE_KEY = "clipsearch:page-size";
 
@@ -36,505 +21,106 @@ const $ = (id) => document.getElementById(id);
 const login = document.body.dataset.login || null;
 
 const state = {
-  /** The record of the streamer of the page, when the cache has one. */
-  streamer: null,
-  /** The clips of the streamer, by id. */
-  clips: new Map(),
-  /** The names of the games, by id. */
-  games: new Map(),
   filters: lib.decodeFilters(new URLSearchParams(location.search).get("f")),
-  /** The AbortController of the running fetch. */
-  fetching: null,
-  /**
-   * The version of the clips and the game names: each change of them
-   * (see changed) makes the sorted clips and the lists of the clippers and
-   * the categories again.
-   */
-  version: 0,
+  /** The number of the newest filters; only the view with this seq shows (see sendView). */
+  sent: 0,
+  /** The last complete view of the worker (see worker.js). */
+  view: null,
+  /** The names of the clippers (by) and the categories (in) of the pills, by id. */
+  names: { by: new Map(), in: new Map() },
 };
 
-/** The clips or the game names changed. */
-function changed() {
-  state.version++;
+// --- The worker
+
+/** The worker, or null when the browser cannot start it (see workerFailed). */
+let worker = null;
+try {
+  worker = new Worker(import.meta.resolve("worker"), { type: "module" });
+} catch {
+  // a browser without module workers
 }
 
-// --- IndexedDB
+/** The calls that wait for their reply, by id: {resolve, reject}. */
+const calls = new Map();
+let lastCall = 0;
 
-const request = (r) =>
-  new Promise((resolve, reject) => {
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
+/** Whether the worker sent a message: an error before it is a failed load. */
+let workerAlive = false;
+/** The worker did not load: no answer comes. */
+let workerDead = false;
+
+/** Calls a function of the worker (see `methods` in worker.js). */
+function call(method, ...args) {
+  if (workerDead || !worker) return Promise.reject(new Error("The worker did not load"));
+  return new Promise((resolve, reject) => {
+    const id = ++lastCall;
+    calls.set(id, { resolve, reject });
+    worker.postMessage({ type: "call", id, method, args });
+  });
+}
+
+/** Calls a function of the worker without its result; a failure shows as the error. */
+const send = (method, ...args) =>
+  call(method, ...args).catch((e) => {
+    if (!workerDead) showError(e.message);
   });
 
-const complete = (tx) =>
-  new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error);
-  });
-
-/**
- * The clips of the first read of the cache, small so that the newest
- * show soon, and of each read after it (see cachedClips).
- */
-const FIRST_BATCH = 1_000;
-const LOAD_BATCH = 50_000;
-
-// Without a version: a new database gets version 1 and the schema, and an
-// existing database opens at its version.
-const db = await new Promise((resolve, reject) => {
-  const open = indexedDB.open("clipsearch");
-  open.onupgradeneeded = () => {
-    const db = open.result;
-    db.createObjectStore("streamers", { keyPath: "id" }).createIndex("login", "login");
-    db.createObjectStore("clips", { keyPath: "id" }).createIndex("broadcaster_created", [
-      "broadcaster",
-      "created",
-      "id",
-    ]);
-    db.createObjectStore("games");
-  };
-  open.onsuccess = () => resolve(open.result);
-  open.onerror = () => reject(open.error);
+worker?.addEventListener("message", ({ data }) => {
+  workerAlive = true;
+  if (data.type === "view") {
+    showView(data);
+  } else if (data.type === "reply") {
+    // none after workerFailed
+    const pending = calls.get(data.id);
+    if (!pending) return;
+    const { resolve, reject } = pending;
+    calls.delete(data.id);
+    if ("error" in data) reject(new Error(data.error));
+    else resolve(data.result);
+  } else if (data.type === "busy") {
+    setBusy(data.busy, data.stoppable);
+  } else if (data.type === "status") {
+    setStatus(data.text);
+  } else if (data.type === "error") {
+    showError(data.message);
+  }
 });
 
-const store = (name, mode = "readonly") => db.transaction(name, mode).objectStore(name);
+worker?.addEventListener("error", (e) => {
+  if (workerAlive) return showError(`The client does not work: ${e.message}`);
+  workerFailed();
+});
 
-/** The index of the clips of a streamer, by time (see streamerRange). */
-const byStreamer = (tx) => (tx ?? db.transaction("clips")).objectStore("clips").index("broadcaster_created");
-
-/**
- * All the keys of the clips of a streamer in "broadcaster_created": a
- * shorter array is less than a longer one with the same start, and an
- * array is greater than all numbers.
- */
-const streamerRange = (id) => IDBKeyRange.bound([id], [id, []]);
-
-async function put(name, values, keys) {
-  const tx = db.transaction(name, "readwrite");
-  const s = tx.objectStore(name);
-  values.forEach((v, i) => s.put(v, keys?.[i]));
-  await complete(tx);
-}
-
-/** Runs `work` with a readwrite transaction of the stores, until the commit. */
-async function transaction(names, work) {
-  const tx = db.transaction(names, "readwrite");
-  work(tx);
-  await complete(tx);
-}
-
-/**
- * Changes the record of a streamer in the transaction, from its version in
- * the database (another tab can have changed it), and copies it into
- * state.streamer when that is this streamer.
- */
-function updateStreamer(tx, id, mutate) {
-  const streamers = tx.objectStore("streamers");
-  const get = streamers.get(id);
-  get.onsuccess = () => {
-    const record = get.result ?? { id, coverage: [], count: 0, bytes: 0 };
-    mutate(record);
-    streamers.put(record);
-    if (state.streamer?.id === id) Object.assign(state.streamer, record);
-  };
-}
-
-/** Adds to the counters of a record, when it has them. */
-function addCounts(record, count, bytes) {
-  if (record.count === undefined) return;
-  record.count += count;
-  record.bytes += bytes;
-}
-
-/**
- * Writes the clips of a streamer, and changes its counters by the
- * difference: a clip that the cache has changes only the size.
- */
-function saveClips(id, clips) {
-  return transaction(["clips", "streamers"], (tx) => {
-    const store = tx.objectStore("clips");
-    let count = 0;
-    let bytes = 0;
-    let pending = clips.length;
-    for (const clip of clips) {
-      const get = store.get(clip.id);
-      get.onsuccess = () => {
-        if (get.result) bytes -= lib.clipBytes(get.result);
-        else count++;
-        bytes += lib.clipBytes(clip);
-        store.put(clip);
-        if (--pending === 0) updateStreamer(tx, id, (r) => addCounts(r, count, bytes));
-      };
-    }
-  });
-}
-
-/**
- * Deletes clips of a streamer, then changes its record with `mutate` (and
- * its counters), in the same transaction.
- */
-function deleteClips(id, keys, mutate = () => {}) {
-  return transaction(["clips", "streamers"], (tx) => {
-    const store = tx.objectStore("clips");
-    let count = 0;
-    let bytes = 0;
-    let pending = keys.length;
-    const finish = () =>
-      updateStreamer(tx, id, (r) => {
-        addCounts(r, -count, -bytes);
-        mutate(r);
-      });
-    if (pending === 0) return finish();
-    for (const key of keys) {
-      const get = store.get(key);
-      get.onsuccess = () => {
-        if (get.result) {
-          count++;
-          bytes += lib.clipBytes(get.result);
-          store.delete(key);
-        }
-        if (--pending === 0) finish();
-      };
-    }
-  });
-}
-
-/**
- * Counts the cached clips of a streamer again, one at a time (a cursor, so
- * that they are not all in memory), and writes its counters. A write of
- * clips at the same time can make them wrong again.
- */
-async function recount(id) {
-  let count = 0;
-  let bytes = 0;
-  await new Promise((resolve, reject) => {
-    const cursor = byStreamer().openCursor(streamerRange(id));
-    cursor.onsuccess = () => {
-      const c = cursor.result;
-      if (!c) return resolve();
-      count++;
-      bytes += lib.clipBytes(c.value);
-      c.continue();
-    };
-    cursor.onerror = () => reject(cursor.error);
-  });
-  await transaction(["streamers"], (tx) =>
-    updateStreamer(tx, id, (r) => {
-      r.count = count;
-      r.bytes = bytes;
-    }),
-  );
-}
-
-async function remove(name, keys) {
-  const tx = db.transaction(name, "readwrite");
-  const s = tx.objectStore(name);
-  for (const key of keys) s.delete(key);
-  await complete(tx);
-}
-
-/** The cached streamer with this login (the newest, when a login moved). */
-async function findStreamer(login) {
-  const found = await request(store("streamers").index("login").getAll(login));
-  return found.sort((a, b) => b.fetched - a.fetched)[0] ?? null;
-}
-
-/**
- * The newest `size` clips of a streamer with an index key up to `upper`
- * (null: all), and the key before them (null: no more clips). A key
- * cursor goes from the newest back over `size` keys (advance does not
- * call the script for each key); one getAll reads the clips after that
- * key. The key has the id, so that no clip is in two batches.
- */
-function newestBatch(broadcaster, upper, size) {
-  return new Promise((resolve, reject) => {
-    const index = byStreamer();
-    const top = upper ?? [broadcaster, []];
-    const range = IDBKeyRange.bound([broadcaster], top);
-    const read = (window, next) => {
-      const get = index.getAll(window);
-      get.onsuccess = () => resolve({ clips: get.result, next });
-      get.onerror = () => reject(get.error);
-    };
-    const cursor = index.openKeyCursor(range, "prev");
-    let started = false;
-    cursor.onsuccess = () => {
-      const c = cursor.result;
-      if (!started && !c) return resolve({ clips: [], next: null });
-      if (!started) {
-        started = true;
-        return c.advance(size);
-      }
-      // fewer than `size` clips are left: all of them
-      if (!c) return read(range, null);
-      read(IDBKeyRange.bound(c.key, top, true), c.key);
-    };
-    cursor.onerror = () => reject(cursor.error);
-  });
-}
-
-/**
- * The cached clips of a streamer, FIRST_BATCH and then LOAD_BATCH at a
- * time, newest first (one read of all the clips of a big streamer is
- * slow, and Firefox refuses results larger than about 246 MB). `batch`
- * gets the clips after each batch.
- */
-async function cachedClips(broadcaster, batch = () => {}) {
-  const clips = new Map();
-  let upper = null;
-  do {
-    const size = clips.size === 0 ? FIRST_BATCH : LOAD_BATCH;
-    const result = await newestBatch(broadcaster, upper, size);
-    for (const c of result.clips) clips.set(c.id, c);
-    batch(clips);
-    upper = result.next;
-  } while (upper !== null);
-  return clips;
-}
-
-/**
- * Reads the cached clips of the streamer into state, with the status. The
- * clips show from the first batch (the newest) on; after a failed read,
- * no streamer is set.
- */
-async function loadStreamer(record) {
-  const total = record.count;
-  let first = true;
-  try {
-    await cachedClips(record.id, (clips) => {
-      const n = clips.size;
-      const of = total > n ? ` of ${total.toLocaleString()}` : "";
-      setStatus(`Loading cached clips… ${n.toLocaleString()}${of}`);
-      state.streamer = record;
-      state.clips = clips;
-      changed();
-      if (first) render();
-      else scheduleRender();
-      first = false;
-    });
-  } catch (e) {
-    state.streamer = null;
-    state.clips = new Map();
-    changed();
-    render();
-    throw e;
-  }
-}
-
-async function loadGames() {
-  const s = store("games");
-  const [keys, names] = await Promise.all([request(s.getAllKeys()), request(s.getAll())]);
-  state.games = new Map(keys.map((k, i) => [k, names[i]]));
-  changed();
-}
-
-// --- Fetch
-
-/**
- * Fetches the clips of the ranges (newest first) into the cache, until
- * `limit` new clips (Infinity: all). The server stops at its own limit
- * too; then this sends the rest again.
- */
-async function run(ranges, limit) {
-  state.fetching?.abort();
-  const controller = new AbortController();
-  state.fetching = controller;
-  navigator.storage?.persist?.();
-  const progress = { seen: new Set(), covered: [], oldest: null };
-  setBusy(true);
-  showError(null);
-  try {
-    let todo = ranges;
-    while (todo.length > 0) {
-      const left = limit - progress.seen.size;
-      const done = await stream(todo, left, progress, controller.signal);
-      if (!done.limited || done.count >= left) break;
-      todo = ranges.flatMap(([s, e]) => lib.gaps(progress.covered, s, e));
-    }
-    const count = progress.seen.size;
-    setStatus(count ? `Fetched ${count.toLocaleString()} clips.` : "No new clips.");
-  } catch (e) {
-    if (e.name !== "AbortError") {
-      setStatus(null);
-      showError(e.message);
-    } else if (state.fetching === controller) {
-      // stopped, not replaced by another fetch: the cache keeps the clips
-      // that came, and the next update fetches the rest
-      const count = progress.seen.size;
-      setStatus(`Stopped after ${count.toLocaleString()} clips.`);
-    }
-  } finally {
-    if (state.fetching === controller) {
-      state.fetching = null;
-      stopWaiting();
-      setBusy(false);
-    }
-    render();
-  }
-}
-
-async function stream(ranges, limit, progress, signal) {
-  const params = new URLSearchParams();
-  params.set("ranges", ranges.map(([s, e]) => `${s}-${e}`).join(","));
-  if (Number.isFinite(limit)) params.set("limit", limit);
-  const response = await fetch(`/api/clips/${encodeURIComponent(login)}?${params}`, { signal });
-  if (!response.ok) throw new Error(lib.fetchErrorMessage(response.status));
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("The connection closed before the end of the clips");
-    buffer += value;
-    let newline;
-    while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline);
-      buffer = buffer.slice(newline + 1);
-      if (!line) continue;
-      const result = await handle(JSON.parse(line), progress);
-      if (result) return result;
-    }
-  }
-}
-
-/** Handles an event of the stream; gives the `done` event at the end. */
-async function handle(event, progress) {
-  if (event.user) {
-    const user = event.user;
-    if (state.streamer?.id !== user.id) {
-      await loadStreamer(
-        (await request(store("streamers").get(user.id))) ?? {
-          id: user.id,
-          coverage: [],
-          count: 0,
-          bytes: 0,
-        },
-      );
-    }
-    await transaction(["streamers"], (tx) =>
-      updateStreamer(tx, user.id, (r) =>
-        Object.assign(r, {
-          login: user.login,
-          display_name: user.display_name,
-          created: Math.floor(Date.parse(user.created_at) / 1000),
-          fetched: Date.now(),
-        }),
-      ),
-    );
-    render();
-  } else if (event.games) {
-    const ids = Object.keys(event.games);
-    const names = Object.values(event.games);
-    ids.forEach((id, i) => state.games.set(id, names[i]));
-    changed();
-    await put("games", names, ids);
-  } else if (event.clips) {
-    const broadcaster = state.streamer.id;
-    for (const clip of event.clips) {
-      clip.broadcaster = broadcaster;
-      state.clips.set(clip.id, clip);
-      progress.seen.add(clip.id);
-    }
-    changed();
-    await saveClips(broadcaster, event.clips);
-    showProgress(progress);
-    scheduleRender();
-  } else if (event.covered) {
-    const [start, end] = event.covered;
-    // the clips of the window that did not come again are deleted
-    const stale = [];
-    for (const clip of state.clips.values()) {
-      if (clip.created >= start && clip.created <= end && !progress.seen.has(clip.id)) {
-        stale.push(clip.id);
-      }
-    }
-    stale.forEach((id) => state.clips.delete(id));
-    if (stale.length) changed();
-    await deleteClips(state.streamer.id, stale, (r) => {
-      r.coverage = lib.addInterval(r.coverage, event.covered);
-      r.fetched = Date.now();
-    });
-    progress.covered = lib.addInterval(progress.covered, event.covered);
-    progress.oldest = Math.min(progress.oldest ?? start, start);
-    showProgress(progress);
-    if (stale.length) scheduleRender();
-  } else if (event.done) {
-    return event.done;
-  } else if (event.waiting !== undefined) {
-    showWaiting(event.waiting, progress);
-  } else if (event.error) {
-    throw new Error(lib.fetchErrorMessage(event.error));
-  }
-  return null;
-}
-
-const now = () => Math.floor(Date.now() / 1000);
-
-/**
- * The first fetch of a streamer: the newest clips, up to FIRST_LIMIT. Else
- * all the clips since the last fetch (and the holes of stopped fetches).
- */
-function update() {
-  const coverage = state.streamer?.coverage ?? [];
-  if (coverage.length === 0) run([[0, now()]], FIRST_LIMIT);
-  else run(lib.updateRanges(coverage, now()), Infinity);
-}
-
-/** All the time that the cache does not cover, until Stop. */
-function loadAll() {
-  run(lib.missingRanges(state.streamer.coverage, now()), Infinity);
-}
-
-/** Fetches all the cached time again: new view counts, no deleted clips. */
-function refresh() {
-  const coverage = state.streamer.coverage;
-  if (coverage.length === 0) return update();
-  run([[coverage[0][0], now()]], Infinity);
+/** The worker did not load (or did not start), and no answer comes. */
+function workerFailed() {
+  workerDead = true;
+  showError("The client does not work: its worker did not start. Reload the page, or use a newer browser.");
+  setStatus(null);
+  setBusy(false, false);
+  // the fetch form still opens the page of another streamer
+  for (const id of ["load-all", "refresh"]) $(id).disabled = true;
+  clearTimeout(filterTimer);
+  clearTimeout(staleTimer);
+  setStale(false, false);
+  $("cards").removeAttribute("aria-busy");
+  for (const { reject } of calls.values()) reject(new Error("The worker did not load"));
+  calls.clear();
 }
 
 // --- Status
 
 /** A fetch (`stoppable`) or a read of the cache runs; the buttons wait. */
-function setBusy(busy, { stoppable = true } = {}) {
+function setBusy(busy, stoppable) {
+  if (busy && stoppable) navigator.storage?.persist?.();
   $("spinner").hidden = !busy;
   $("stop").hidden = !busy || !stoppable;
-  $("status").hidden = false;
+  $("status").hidden = !busy && $("status-text").textContent === "";
   for (const id of ["fetch-button", "load-all", "refresh"]) $(id).disabled = busy;
-  if (busy) setStatus(stoppable ? "Fetching clips…" : "Loading cached clips…");
 }
 
 function setStatus(text) {
-  $("status").hidden = text === null;
+  $("status").hidden = text === null && $("spinner").hidden;
   $("status-text").textContent = text ?? "";
-}
-
-let waitTimer = null;
-
-/**
- * The server waits `seconds` for the rate limit of Twitch (0: it does
- * not wait any more): a countdown in the status, until the end of the
- * wait.
- */
-function showWaiting(seconds, progress) {
-  stopWaiting();
-  if (seconds === 0) return showProgress(progress);
-  const end = Date.now() + seconds * 1000;
-  const tick = () => {
-    const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-    setStatus(`Rate-limited by Twitch, waiting... ${left} s`);
-  };
-  tick();
-  waitTimer = setInterval(tick, 1000);
-}
-
-function stopWaiting() {
-  clearInterval(waitTimer);
-  waitTimer = null;
-}
-
-function showProgress(progress) {
-  let text = `Fetching clips… ${progress.seen.size.toLocaleString()} clips`;
-  if (progress.oldest !== null) text += `, back to ${formatDate(progress.oldest)}`;
-  setStatus(text);
 }
 
 function showError(message) {
@@ -546,83 +132,73 @@ const formatDate = (unix) => new Date(unix * 1000).toLocaleDateString();
 
 // --- Render
 
-let renderTimer = null;
-/** The time of the last render, in ms. */
-let renderTime = 0;
-
-/**
- * A render soon, while clips come: after RENDER_INTERVAL, or 4 times the
- * time of the last render when that is longer, so that the renders take
- * at most a fifth of the time.
- */
-function scheduleRender() {
-  renderTimer ??= setTimeout(
-    () => {
-      renderTimer = null;
-      render();
-    },
-    Math.max(RENDER_INTERVAL, 4 * renderTime),
-  );
-}
-
 let filterTimer = null;
+let staleTimer = null;
 
-/** A render after FILTER_DELAY, again from the start at each call. */
-function renderAfterInput() {
+/**
+ * Sends the filters to the worker, which sends the view for them (and
+ * again when the clips change). When the view does not come in
+ * STALE_DELAY, the cards dim and the spinner shows.
+ */
+function sendView() {
   clearTimeout(filterTimer);
-  filterTimer = setTimeout(render, FILTER_DELAY);
+  if (workerDead) return renderControls();
+  state.sent++;
+  worker?.postMessage({ type: "view", seq: state.sent, filters: state.filters, pageSize });
+  $("cards").setAttribute("aria-busy", "true");
+  renderControls();
+  clearTimeout(staleTimer);
+  staleTimer = setTimeout(() => setStale(true, true), STALE_DELAY);
+}
+
+/** A new view after FILTER_DELAY, again from the start at each call. */
+function sendViewAfterInput() {
+  if (workerDead) return;
+  // the filters changed: the cards and the views for the old filters are old
+  state.sent++;
+  $("cards").setAttribute("aria-busy", "true");
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(sendView, FILTER_DELAY);
+}
+
+/** Dims the cards (`dim`), shows the spinner of the list (`spin`). */
+function setStale(dim, spin) {
+  $("cards").classList.toggle("stale", dim);
+  $("list-spinner").hidden = !spin;
 }
 
 /**
- * The clips sorted by the sort of the filters, and the names of the
- * clippers. They change only with the clips (state.version) and the sort,
- * so that a render only filters the sorted clips (the filter keeps the
- * order).
+ * Shows a view of the worker, when it is for the newest filters. A
+ * partial view has only the cards; the counts and the pager wait for the
+ * complete view.
  */
-const derived = {
-  version: -1,
-  sort: null,
-  sorted: [],
-  /** The names of the clippers, by id (for the pills). */
-  clipperNames: new Map(),
-};
-
-const NO_CATEGORY = "(no category)";
-
-const categoryName = (id) => (id === "" ? NO_CATEGORY : (state.games.get(id) ?? id));
-
-/** The names of the clippers, for the current clips. */
-function updateLists() {
-  if (derived.version === state.version) return;
-  derived.clipperNames = new Map();
-  for (const c of state.clips.values()) derived.clipperNames.set(c.creator_id, c.creator_name);
-  // the sorted clips are for an older version
-  derived.sort = null;
-  derived.version = state.version;
-}
-
-function sortedClips(f) {
-  updateLists();
-  const { sort, desc } = lib.effectiveSort(f);
-  const sortKey = `${sort}${desc}`;
-  if (derived.sort !== sortKey) {
-    derived.sorted = lib.sortClips([...state.clips.values()], f, state.games);
-    derived.sort = sortKey;
+function showView(view) {
+  if (view.seq !== state.sent) return;
+  if (view.partial) {
+    renderCards(view.clips);
+    clearTimeout(staleTimer);
+    setStale(false, true);
+    return;
   }
-  return derived.sorted;
+  clearTimeout(staleTimer);
+  setStale(false, false);
+  $("cards").removeAttribute("aria-busy");
+  state.view = view;
+  render();
 }
 
 function render() {
-  clearTimeout(filterTimer);
-  const started = performance.now();
-  const streamer = state.streamer;
+  const view = state.view;
+  if (!view) return;
+  const streamer = view.streamer;
   $("clips").hidden = !streamer;
   $("cache-start").hidden = Boolean(streamer);
   if (!streamer) return;
-  const f = state.filters;
-  const sorted = sortedClips(f);
+  for (const [id, name] of view.names.clippers) state.names.by.set(id, name);
+  for (const [id, name] of view.names.categories) state.names.in.set(id, name);
 
-  $("total").textContent = sorted.length.toLocaleString();
+  $("total").textContent = view.total.toLocaleString();
+  $("shown").textContent = view.shown.toLocaleString();
   const link = $("streamer-link");
   link.textContent = streamer.display_name;
   link.href = `https://www.twitch.tv/${encodeURIComponent(streamer.login)}`;
@@ -634,25 +210,23 @@ function render() {
   const complete = coverage.length === 1 && coverage[0][0] <= first;
   $("load-all").hidden = coverage.length === 0 || complete;
 
+  renderCards(view.clips);
+  for (const pager of document.querySelectorAll(".pager")) renderPager(pager, view.page, view.last);
+  checkWrap();
+  renderControls();
+}
+
+/** The parts of the page that only the filters change: the pills, the sort links. */
+function renderControls() {
+  const f = state.filters;
   renderPills();
   $("clear-filters").disabled = !lib.hasFilters(f);
-
-  const filtered = lib.applyFilters(sorted, f);
-  $("shown").textContent = filtered.length.toLocaleString();
-  const last = lib.lastPage(filtered.length, pageSize);
-  const page = Math.min(f.page, last);
-  const start = (page - 1) * pageSize;
-  renderCards(filtered.slice(start, start + pageSize));
-
-  for (const pager of document.querySelectorAll(".pager")) renderPager(pager, page, last);
-  checkWrap();
   const { sort, desc } = lib.effectiveSort(f);
   for (const a of document.querySelectorAll("[data-sort]")) {
     const active = a.dataset.sort === sort;
     a.classList.toggle("active", active);
     a.querySelector(".sort-mark").textContent = active ? (desc ? " ▼" : " ▲") : "";
   }
-  renderTime = performance.now() - started;
 }
 
 const template = $("card").content.firstElementChild;
@@ -698,10 +272,12 @@ function card() {
   });
   $$(".category").addEventListener("click", (e) => {
     e.preventDefault();
+    state.names.in.set(entry.clip.game, entry.clip.category);
     setFilters({ categories: [entry.clip.game] });
   });
   $$(".clipper").addEventListener("click", (e) => {
     e.preventDefault();
+    state.names.by.set(entry.clip.creator_id, entry.clip.creator_name);
     setFilters({ clippers: [entry.clip.creator_id] });
   });
   return entry;
@@ -727,7 +303,7 @@ function fillCard(entry, clip) {
   set(duration, "textContent", lib.formatDuration(clip.duration));
   set(duration, "title", `${clip.duration} s`);
   set($$(".views"), "textContent", `${clip.views.toLocaleString()} views`);
-  set($$(".category"), "textContent", categoryName(clip.game));
+  set($$(".category"), "textContent", clip.category);
   set($$(".clipper"), "textContent", clip.creator_name);
   const date = $$(".date");
   const created = new Date(clip.created * 1000);
@@ -831,17 +407,17 @@ function writeUrl() {
 /**
  * Changes the filters; each change goes back to page 1 unless `keepPage`.
  * A change from the inputs (`input`) has its values in the form already,
- * and renders after FILTER_DELAY.
+ * and the view waits FILTER_DELAY.
  */
 function setFilters(changes, { keepPage = false, input = false } = {}) {
   Object.assign(state.filters, changes);
   if (!keepPage) state.filters.page = 1;
   writeUrl();
   if (input) {
-    renderAfterInput();
+    sendViewAfterInput();
   } else {
     filtersToForm();
-    render();
+    sendView();
   }
 }
 
@@ -853,37 +429,11 @@ $("filters").addEventListener("input", () => {
 
 // --- The pills and the suggestions of the search box
 
-/** The filter of each kind of token (see lib.activeToken), and its id and name in a clip. */
+/** The filter of each kind of token (see lib.activeToken). */
 const KINDS = {
-  by: { filter: "clippers", id: (c) => c.creator_id, name: (c) => c.creator_name },
-  in: { filter: "categories", id: (c) => c.game, name: (c) => categoryName(c.game) },
+  by: { filter: "clippers" },
+  in: { filter: "categories" },
 };
-
-/** The entries of the last suggestions, and the key of their filters. */
-const suggestionCache = { key: null, entries: [] };
-
-/**
- * The clippers or the categories of the token, with the number of the
- * clips that pass the other filters: the ranges, the title (without the
- * token) and the pills of the other kind. The pills of the same kind are
- * not used, because a clip can have any of them.
- */
-function suggestionEntries(token) {
-  const kind = KINDS[token.kind];
-  const f = {
-    ...state.filters,
-    title: lib.removeToken(search.value, token).text,
-    [kind.filter]: [],
-    page: 1,
-  };
-  const key = `${state.version} ${token.kind} ${lib.encodeFilters(f)}`;
-  if (suggestionCache.key !== key) {
-    const clips = lib.applyFilters(sortedClips(state.filters), f);
-    suggestionCache.entries = lib.suggestionEntries(clips, kind.id, kind.name);
-    suggestionCache.key = key;
-  }
-  return suggestionCache.entries;
-}
 
 function pill(kind, name, remove) {
   const span = document.createElement("span");
@@ -912,30 +462,77 @@ function renderPills() {
   const f = state.filters;
   $("pills").replaceChildren(
     ...f.clippers.map((id) =>
-      pill("by", derived.clipperNames.get(id) ?? id, () => removeId("clippers", id)),
+      pill("by", state.names.by.get(id) ?? id, () => removeId("clippers", id)),
     ),
-    ...f.categories.map((id) => pill("in", categoryName(id), () => removeId("categories", id))),
+    ...f.categories.map((id) =>
+      pill("in", state.names.in.get(id) ?? id, () => removeId("categories", id)),
+    ),
   );
 }
 
 /** The open list of suggestions: the token, the entries and the selected one. */
 let suggested = null;
 
+/** The number of the newest request of suggestions (see updateSuggestions). */
+let suggestSeq = 0;
+/** Whether a request of suggestions waits for its answer. */
+let suggesting = false;
+/**
+ * The request of suggestions during which Enter or Tab came (0: none):
+ * its first suggestion is accepted when it comes. A newer request (more
+ * input) discards it.
+ */
+let acceptFirst = 0;
+
 function closeSuggestions() {
+  suggestSeq++;
+  suggesting = false;
+  suggestions.removeAttribute("aria-busy");
+  acceptFirst = 0;
   suggested = null;
   suggestions.hidden = true;
   search.setAttribute("aria-expanded", "false");
   search.removeAttribute("aria-activedescendant");
 }
 
-/** Shows the suggestions for the token at the caret, or closes them. */
-function updateSuggestions() {
+/**
+ * Shows the suggestions for the token at the caret, or closes them: the
+ * clippers or the categories of the clips that pass the other filters
+ * (the ranges, the title without the token and the pills of the other
+ * kind; not the pills of the same kind, because a clip can have any of
+ * them), with their number of clips. The worker makes them; a newer
+ * request or a close discards the answer of an older one.
+ */
+async function updateSuggestions() {
   const token =
     document.activeElement === search ? lib.activeToken(search.value, search.selectionStart) : null;
   if (!token) return closeSuggestions();
-  const kind = KINDS[token.kind];
-  const taken = new Set(state.filters[kind.filter]);
-  const entries = lib.suggest(suggestionEntries(token), token.query, taken);
+  const seq = ++suggestSeq;
+  // the open list removes the token at its new place (see accept)
+  if (suggested?.token.kind === token.kind) suggested.token = token;
+  const filter = KINDS[token.kind].filter;
+  const filters = {
+    ...state.filters,
+    title: lib.removeToken(search.value, token).text,
+    [filter]: [],
+    page: 1,
+  };
+  let entries;
+  suggesting = true;
+  suggestions.setAttribute("aria-busy", "true");
+  try {
+    entries = await call("suggest", {
+      kind: token.kind,
+      filters,
+      query: token.query,
+      taken: state.filters[filter],
+    });
+  } catch {
+    entries = [];
+  }
+  if (seq !== suggestSeq) return;
+  suggesting = false;
+  suggestions.removeAttribute("aria-busy");
   if (entries.length === 0) return closeSuggestions();
   suggested = { token, entries, selected: 0 };
   suggestions.replaceChildren();
@@ -944,6 +541,7 @@ function updateSuggestions() {
   suggestions.hidden = false;
   search.setAttribute("aria-expanded", "true");
   select(0);
+  if (acceptFirst === seq) accept(0);
 }
 
 /**
@@ -994,6 +592,7 @@ function select(i) {
 function accept(i) {
   const { token, entries } = suggested;
   const filter = KINDS[token.kind].filter;
+  state.names[token.kind].set(entries[i].id, entries[i].name);
   const { text, caret } = lib.removeToken(search.value, token);
   closeSuggestions();
   setFilters({ title: text, [filter]: [...state.filters[filter], entries[i].id] });
@@ -1006,7 +605,16 @@ search.addEventListener("click", updateSuggestions);
 search.addEventListener("blur", closeSuggestions);
 
 search.addEventListener("keydown", (e) => {
-  if (suggested) {
+  // the keys of an input method
+  if (e.isComposing) return;
+  if (suggesting && (e.key === "Enter" || e.key === "Tab")) {
+    // the open list can be for an older text
+    e.preventDefault();
+    acceptFirst = suggestSeq;
+  } else if (suggesting && e.key === "Escape") {
+    e.preventDefault();
+    closeSuggestions();
+  } else if (suggested) {
     const last = suggested.entries.length - 1;
     if (e.key === "ArrowDown") select(suggested.selected === last ? 0 : suggested.selected + 1);
     else if (e.key === "ArrowUp") select(suggested.selected === 0 ? last : suggested.selected - 1);
@@ -1051,8 +659,6 @@ for (const a of document.querySelectorAll("[data-sort]")) {
   });
 }
 
-// --- Fetch controls
-
 // --- Page size (a preference of the browser, not in the URL)
 
 const pageSizeSelect = $("page-size");
@@ -1068,33 +674,39 @@ pageSizeSelect.addEventListener("change", () => {
   setFilters({ page }, { keepPage: true });
 });
 
+// --- Fetch controls
+
+/** Starts a fetch of the worker; the buttons wait at once, not after the answer of the worker. */
+function startFetch(method) {
+  setBusy(true, true);
+  setStatus("Fetching clips…");
+  call(method).catch((e) => {
+    setStatus(null);
+    setBusy(false, true);
+    showError(e.message);
+  });
+}
+
 $("fetch-form").addEventListener("submit", (e) => {
   // the same streamer: fetch the new clips without a new page
-  if (login && $("user").value.trim().toLowerCase() === login) {
+  // without the worker, the form opens the page again
+  if (login && worker && !workerDead && $("user").value.trim().toLowerCase() === login) {
     e.preventDefault();
-    update();
+    startFetch("update");
   }
 });
 
-$("stop").addEventListener("click", () => state.fetching?.abort());
-$("load-all").addEventListener("click", loadAll);
-$("refresh").addEventListener("click", refresh);
+$("stop").addEventListener("click", () => send("stop"));
+$("load-all").addEventListener("click", () => startFetch("loadAll"));
+$("refresh").addEventListener("click", () => startFetch("refresh"));
 
 // --- Cache dialog
 
 const dialog = $("cache");
 
-/**
- * The table of the cache, from the counters of the streamers (see
- * saveClips). A streamer without counters is counted first.
- */
+/** The table of the cache, from the counters of the streamers (see saveClips in worker.js). */
 async function renderCache() {
-  let streamers = await request(store("streamers").getAll());
-  const unknown = streamers.filter((s) => s.count === undefined);
-  if (unknown.length) {
-    for (const s of unknown) await recount(s.id);
-    streamers = await request(store("streamers").getAll());
-  }
+  const streamers = await call("streamers");
   const rows = [];
   let totalClips = 0;
   let totalBytes = 0;
@@ -1140,47 +752,33 @@ $("cache-recount").addEventListener("click", async () => {
   const button = $("cache-recount");
   button.disabled = true;
   try {
-    for (const s of await request(store("streamers").getAll())) await recount(s.id);
+    await call("recount");
     await renderCache();
+  } catch (e) {
+    showFailure(e);
   } finally {
     button.disabled = false;
   }
 });
 
-function forgetCurrent() {
-  state.fetching?.abort();
-  state.streamer = null;
-  state.clips = new Map();
-  changed();
-  render();
-}
+/** A failure of the worker in the dialog shows as the error. */
+const showFailure = (e) => showError(e.message);
 
-async function clearStreamer(streamer) {
+function clearStreamer(streamer) {
   const count = streamer.count?.toLocaleString() ?? "all the";
   if (!confirm(`Delete the ${count} cached clips of ${streamer.display_name}?`)) return;
-  const id = streamer.id;
-  if (state.streamer?.id === id) forgetCurrent();
-  const keys = await request(byStreamer().getAllKeys(streamerRange(id)));
-  await remove("clips", keys);
-  await remove("streamers", [id]);
-  await renderCache();
+  call("clear", streamer.id).then(renderCache).catch(showFailure);
 }
 
-$("cache-clear-all").addEventListener("click", async () => {
+$("cache-clear-all").addEventListener("click", () => {
   if (!confirm("Delete all the cached clips?")) return;
-  forgetCurrent();
-  const tx = db.transaction(["streamers", "clips", "games"], "readwrite");
-  for (const name of ["streamers", "clips", "games"]) tx.objectStore(name).clear();
-  await complete(tx);
-  state.games = new Map();
-  changed();
-  await renderCache();
+  call("clearAll").then(renderCache).catch(showFailure);
 });
 
 for (const button of document.querySelectorAll(".cache-open")) {
   button.addEventListener("click", () => {
     dialog.showModal();
-    renderCache();
+    renderCache().catch(showFailure);
   });
 }
 $("cache-close").addEventListener("click", () => dialog.close());
@@ -1214,24 +812,11 @@ closeOnBackdrop(player);
 // --- Start
 
 filtersToForm();
+sendView();
+// the buttons wait at once, not after the answer of the worker
 if (login) {
-  setBusy(true, { stoppable: false });
-  let loaded = false;
-  try {
-    await loadGames();
-    const record = await findStreamer(login);
-    if (record) await loadStreamer(record);
-    loaded = true;
-    setStatus(null);
-  } catch (e) {
-    setStatus(null);
-    showError(`Cannot read the cached clips: ${e.message}`);
-  } finally {
-    setBusy(false);
-    $("status").hidden = $("status-text").textContent === "";
-  }
-  render();
-  if (loaded) update();
-} else {
-  render();
+  setBusy(true, false);
+  setStatus("Loading cached clips…");
 }
+if (worker) send("start", login);
+else workerFailed();

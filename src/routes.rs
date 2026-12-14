@@ -19,7 +19,7 @@ use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
 use crate::{
     fetch::{self, Event},
-    page::{self, APP, LIB, STYLE},
+    page::{self, APP, LIB, STYLE, WORKER},
     twitch::Twitch,
 };
 
@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .merge(STYLE.into_router())
         .merge(LIB.into_router())
         .merge(APP.into_router())
+        .merge(WORKER.into_router())
         .with_state(state)
         .layer(middleware::from_fn(log_requests))
 }
@@ -286,10 +287,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_assets_are_served() {
-        for asset in [&STYLE, &LIB, &APP] {
+        for asset in [&STYLE, &LIB, &APP, &WORKER] {
             let response = get(asset.path()).await;
             assert_eq!(response.status(), StatusCode::OK, "{}", asset.path());
         }
+    }
+
+    #[tokio::test]
+    async fn the_worker_imports_lib_at_its_path() {
+        let body = axum::body::to_bytes(get(WORKER.path()).await.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains(&format!(r#"from "{}";"#, LIB.path())));
+        assert!(!body.contains(r#"from "lib";"#));
     }
 
     #[test]

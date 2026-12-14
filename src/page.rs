@@ -1,7 +1,7 @@
 //! The page: the HTML document, the site CSS and the scripts.
 //!
-//! The server renders the forms and the empty table; `app.js` keeps the
-//! clips in IndexedDB and renders the rows (see `assets/app.js`).
+//! The server renders the forms and the empty list; `worker.js` keeps the
+//! clips in IndexedDB, and `app.js` renders the cards (see `assets/`).
 
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
@@ -120,6 +120,16 @@ input:focus, select:focus, button:focus-visible {
 table { border-collapse: collapse; width: 100%; margin-bottom: 1rem; }
 th, td { padding: 0.5rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.spinner {
+    display: inline-block;
+    flex: none;
+    width: 1rem;
+    height: 1rem;
+    border: 0.15rem solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+}
 "#;
 
 /// All the site CSS, `/style.css`: the global rules and every `css!`
@@ -134,15 +144,28 @@ pub static STYLE: Asset = Asset::new("style", "css", asset::CSS, || {
         .into()
 });
 
-/// The pure functions of the client (the filters, the time ranges), in a
-/// module of their own, so that node can test them.
+/// The functions of the client without the DOM, IndexedDB or messages
+/// (the filters, the sort, the time ranges), in a module of their own, so
+/// that node can test them.
 pub static LIB: Asset = Asset::new("lib", "js", asset::JS, || {
     include_bytes!("../assets/lib.js").into()
 });
 
-/// The client: the cache, the fetch and the table.
+/// The page side of the client: the forms, the cards and the dialogs.
 pub static APP: Asset = Asset::new("app", "js", asset::JS, || {
     include_bytes!("../assets/app.js").into()
+});
+
+/// The data side of the client, in a worker: the cache, the fetch, the
+/// sort and the filter. A worker does not use the import map of the page,
+/// so its import of `lib` gets the path of [`LIB`].
+pub static WORKER: Asset = Asset::new("worker", "js", asset::JS, || {
+    let source = include_str!("../assets/worker.js");
+    let import = r#"from "lib";"#;
+    assert!(source.contains(import), "worker.js imports lib");
+    source
+        .replacen(import, &format!(r#"from "{}";"#, LIB.path()), 1)
+        .into()
 });
 
 fn minify(css: &str) -> Result<String, String> {
@@ -167,7 +190,11 @@ pub fn page(login: Option<&str>, error: Option<&str>, goatcounter: Option<&str>)
         Some(login) => format!("{login} - Twitch Clips Searcher"),
         None => "Twitch Clips Searcher".to_owned(),
     };
-    let import_map = format!(r#"{{"imports":{{"lib":"{}"}}}}"#, LIB.path());
+    let import_map = format!(
+        r#"{{"imports":{{"lib":"{}","worker":"{}"}}}}"#,
+        LIB.path(),
+        WORKER.path()
+    );
     // the content is not wider than this, in the middle of wide screens
     let style = css! {
         max-width: 1320px;
@@ -355,16 +382,6 @@ fn fetch_form(login: Option<&str>, error: Option<&str>) -> Markup {
         gap: 0.5rem;
         color: var(--muted);
         font-size: 0.875rem;
-
-        .spinner {
-            display: inline-block;
-            width: 1rem;
-            height: 1rem;
-            border: 0.15rem solid currentColor;
-            border-right-color: transparent;
-            border-radius: 50%;
-            animation: spin 0.75s linear infinite;
-        }
     };
     html! {
         form #fetch-form .(form_row()) action="/" method="get" {
@@ -390,8 +407,8 @@ fn fetch_form(login: Option<&str>, error: Option<&str>) -> Markup {
     }
 }
 
-/// The clips: the summary, the filters, the pages and the table. Hidden
-/// until the client has clips of the streamer.
+/// The clips: the summary, the filters, the pages and the cards. Hidden
+/// until the worker has a record of the streamer.
 fn clips() -> Markup {
     let summary = css! {
         display: flex;
@@ -425,7 +442,7 @@ fn clips() -> Markup {
             font-size: 0.875rem;
         }
         // the parts are on two lines: each line in the middle (app.js
-        // sets the class, see watchWrap)
+        // sets the class, see checkWrap)
         &.wrapped {
             justify-content: center;
         }
@@ -435,6 +452,12 @@ fn clips() -> Markup {
         flex-direction: column;
         gap: 0.75rem;
         margin-bottom: 1rem;
+        transition: opacity 0.2s;
+
+        // the view for new filters did not come yet (app.js)
+        &.stale {
+            opacity: 0.5;
+        }
     };
     html! {
         section #clips hidden {
@@ -537,6 +560,8 @@ fn sort_bar() -> Markup {
                 (link("g", "Category"))
                 (link("c", "Clipper"))
             }
+            // the worker makes the view for new filters (app.js)
+            span.spinner #list-spinner role="status" aria-label="Updating the clips" hidden {}
         }
     }
 }
