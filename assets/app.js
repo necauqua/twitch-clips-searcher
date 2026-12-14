@@ -728,7 +728,11 @@ async function renderCache() {
   const rows = [];
   let totalClips = 0;
   let totalBytes = 0;
-  for (const streamer of streamers.sort((a, b) => b.fetched - a.fetched)) {
+  // the largest first; equal sizes by login
+  streamers.sort(
+    (a, b) => b.bytes - a.bytes || (a.login < b.login ? -1 : a.login > b.login ? 1 : 0),
+  );
+  for (const streamer of streamers) {
     const { count, bytes } = streamer;
     totalClips += count;
     totalBytes += bytes;
