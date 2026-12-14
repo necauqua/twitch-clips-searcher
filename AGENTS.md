@@ -160,7 +160,11 @@ https://clips.necauq.ua.
   `docker-clipsearch` unit, then waits for the `ok` of `/health`. The
   config of the server is not in this repository. Its container does not
   pull the image, so on a new server the image must be there (`just
-  deploy`) before the config that starts the unit. The stream sends `X-Accel-Buffering: no`, so that a
+  deploy`) before the config that starts the unit. The build does not see
+  `.jj`, so `just deploy` gives the commit id of `@-` (with `-dirty` when
+  `@` is not empty) as the build arg `CLIPSEARCH_COMMIT`, and the start of
+  the URL of a commit as `CLIPSEARCH_GIT_COMMIT_URL`; the footer shows the
+  commit, a link when it has the URL, and `dev` without the commit. The stream sends `X-Accel-Buffering: no`, so that a
   reverse proxy (nginx) does not buffer it.
 - Do not write internal details of the infrastructure (host names, other
   projects, machine names) into this repository.

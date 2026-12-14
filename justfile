@@ -2,6 +2,8 @@
 host := env("CLIPSEARCH_DEPLOY_HOST", "")
 url := "https://clips.necauq.ua"
 image := "localhost/clipsearch:latest"
+# the start of the URL of a commit, for the link in the footer
+commit_url := "https://github.com/necauqua/twitch-clips-searcher/commit/"
 
 default:
     @just --list
@@ -34,7 +36,14 @@ deploy:
         echo "set CLIPSEARCH_DEPLOY_HOST (the SSH host, e.g. in .env)" >&2
         exit 1
     fi
-    podman build -t "{{image}}" .
+    # the parent of the working copy, "-dirty" when the working copy has
+    # changes
+    commit="$(jj log --no-graph -r @- -T commit_id)"
+    commit+="$(jj log --no-graph -r @ -T 'if(empty, "", "-dirty")')"
+    podman build \
+        --build-arg CLIPSEARCH_COMMIT="$commit" \
+        --build-arg CLIPSEARCH_GIT_COMMIT_URL="{{commit_url}}" \
+        -t "{{image}}" .
 
     # the root shell of the server is fish, so the scripts go to bash
     ssh "{{host}}" bash -s <<'EOF'

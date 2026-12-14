@@ -17,6 +17,11 @@ RUN mkdir src \
 
 COPY . .
 
+# the commit id and the start of its URL for the footer (`just deploy` gives
+# them; the build does not see .jj or .git)
+ARG CLIPSEARCH_COMMIT
+ARG CLIPSEARCH_GIT_COMMIT_URL
+
 # touch: cargo must not use the stub builds from above
 RUN touch src/main.rs src/lib.rs \
     && cargo build --release \
