@@ -10,4 +10,8 @@
     # CLIPSEARCH_TWITCH_CLIENT_ID and CLIPSEARCH_TWITCH_CLIENT_SECRET go
     # into .env
   };
+
+  # .envrc loads .env: the dotenv integration of devenv puts its values
+  # into the shell derivation, in the world-readable /nix/store
+  dotenv.disableHint = true;
 }
