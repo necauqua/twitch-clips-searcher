@@ -378,15 +378,30 @@ export function titleFilter(f) {
 }
 
 /**
+ * Whether the terms of parseQuery `query` let only clips pass that the
+ * terms `old` let pass too, so that a filter of the clips of `old` is
+ * enough: each include term of `old` is in an include term of `query`,
+ * and each exclude term of `old` has an exclude term of `query` in it.
+ * For example "omega" narrows "omeg", and "-f" narrows "-fa".
+ */
+export function narrows(query, old) {
+  return (
+    old.include.every((t) => query.include.some((u) => u.includes(t))) &&
+    old.exclude.every((t) => query.exclude.some((u) => t.includes(u)))
+  );
+}
+
+/**
  * The clips of one page of the clips that pass the filters, in the order of
  * `clips`: {clips, shown, page, last}, where `shown` is the number of the
  * clips that pass, `page` is the page of the filters but not before the
- * first or after the last page, and `last` is the last page. `early` (optional) gets the
- * clips of the page and the index in `clips` after the last of them,
- * before the end of the scan. `test` (optional) is the filter function,
- * when `clips` already passed some of the filters.
+ * first or after the last page, and `last` is the last page. Options:
+ * `early` gets the clips of the page and the index in `clips` after the
+ * last of them, before the end of the scan; `test` is the filter function
+ * (default: all the filters), when `clips` already passed some of them;
+ * `matched` is an array that gets all the clips that pass.
  */
-export function pageOf(clips, f, size, early = null, test = clipFilter(f)) {
+export function pageOf(clips, f, size, { early = null, test = clipFilter(f), matched = null } = {}) {
   const wanted = Math.max(1, f.page);
   let start = (wanted - 1) * size;
   let found = [];
@@ -394,6 +409,7 @@ export function pageOf(clips, f, size, early = null, test = clipFilter(f)) {
   for (let i = 0; i < clips.length; i++) {
     const c = clips[i];
     if (!test(c)) continue;
+    matched?.push(c);
     if (shown >= start && shown < start + size) {
       found.push(c);
       if (found.length === size) early?.(found, i + 1);
@@ -405,7 +421,7 @@ export function pageOf(clips, f, size, early = null, test = clipFilter(f)) {
   if (page !== wanted) {
     // the page is after the last page: the clips of the last page
     start = (page - 1) * size;
-    found = clips.filter(test).slice(start, start + size);
+    found = (matched ?? clips.filter(test)).slice(start, start + size);
   }
   return { clips: found, shown, page, last };
 }

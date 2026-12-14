@@ -50,7 +50,12 @@ https://clips.necauq.ua.
   the title search (`lib.titleFilter`) on the clips that passed. It keeps
   the result of the first pass (`baseClips`; one for the view and one for
   the suggestions) until the clips, the sort or those filters change, so
-  that a change of the search text examines only those clips. It
+  that a change of the search text examines only those clips. It also
+  keeps the newest results of the title search (`titleSource`, at most
+  1,000,000 clips together): a query that is at least as strict as one of
+  them (`lib.narrows`: each include term in a longer one, each exclude
+  term with a shorter one in it) filters only the clips of the smallest
+  of them, so that typing a word examines fewer clips at each key. It
   makes the search/sort keys of new clips in small steps. The page sends
   the filters (`view` messages with a `seq`); the worker answers only the
   newest (after the start has read the first clips from the cache), and
@@ -128,7 +133,8 @@ https://clips.necauq.ua.
   new one gets version 1 and the full schema). A change of the schema
   after the release needs a version and an upgrade.
 - Browser checks (puppeteer-core, scripts in the untracked `local/`) run
-  in the sandbox against the debug server. Request interception catches
+  in the sandbox against the debug server. The server embeds the assets
+  at compile time: build it again after a change of `assets/`. Request interception catches
   the fetches of the worker (Chromium and Firefox); `page.workers()`
   reaches the worker (Chromium only). Wait for `#cards` without
   `aria-busy` before a read or a click of the list, and for

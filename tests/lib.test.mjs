@@ -109,6 +109,38 @@ test("the base filter and the title filter together are the filters", () => {
   assert.equal(lib.titleFilter({ ...lib.defaultFilters(), title: "  ", vmin: "1" }), null);
 });
 
+test("a query narrows another when it lets fewer clips pass", () => {
+  const narrows = (query, old) => lib.narrows(lib.parseQuery(query), lib.parseQuery(old));
+  // typing a word, a phrase, more words
+  assert.ok(narrows("omega", "omeg"));
+  assert.ok(narrows("omega lul", "omega"));
+  assert.ok(narrows("omega ", "omega"));
+  assert.ok(narrows('"chat mo', '"chat m'));
+  assert.ok(narrows('"chat m', "chat"));
+  assert.ok(narrows("omega by:cl", "omega"));
+  assert.ok(narrows("omega -", "omega"));
+  assert.ok(narrows("omega -f", "omega"));
+  assert.ok(narrows("omega -f", "omega -fa"));
+  assert.ok(narrows("Omégá", "omeg"));
+  // fewer or other terms: not
+  assert.ok(!narrows("omeg", "omega"));
+  assert.ok(!narrows("omega -fa", "omega -f"));
+  assert.ok(!narrows("omega", "omega -f"));
+  assert.ok(!narrows("lul", "omega"));
+  assert.ok(!narrows('"chat m', "chat moment"));
+  assert.ok(!narrows("-omega", "omega"));
+  // the clips of a narrower query pass the old query
+  const clips = ["omega lul", "omegalul", "omega fail", "chat moment", "fa", ""].map((title, i) =>
+    clip(String(i), { title }),
+  );
+  const pairs = [["omega", "omeg"], ["omega lul", "omega"], ["omega -f", "omega -fa"], ['"a m', "a"]];
+  for (const [query, old] of pairs) {
+    const passed = lib.applyFilters(clips, { ...lib.defaultFilters(), title: old });
+    const narrowed = lib.applyFilters(passed, { ...lib.defaultFilters(), title: query });
+    assert.deepEqual(narrowed, lib.applyFilters(clips, { ...lib.defaultFilters(), title: query }));
+  }
+});
+
 test("the base filter key ignores the title, the sort, the page and the order of ids", () => {
   const key = (changes) => lib.baseFilterKey({ ...lib.defaultFilters(), ...changes });
   assert.equal(key({ vmin: "100" }), key({ vmin: "0100", title: "x", sort: "v", page: 3 }));
@@ -355,15 +387,23 @@ test("a page of the filtered clips", () => {
   assert.deepEqual([after.page, after.last], [3, 3]);
   // the clips of the page before the end of the scan
   const early = [];
-  lib.pageOf(clips, f({}), 10, (found, next) => early.push([found.map((c) => c.id), next]));
+  lib.pageOf(clips, f({}), 10, { early: (found, next) => early.push([found.map((c) => c.id), next]) });
   assert.deepEqual(early, [[["5", "6", "7", "8", "9", "10", "11", "12", "13", "14"], 15]]);
   early.length = 0;
-  lib.pageOf(clips, f({ page: 2 }), 10, (found, next) => early.push([found[0].id, next]));
+  lib.pageOf(clips, f({ page: 2 }), 10, { early: (found, next) => early.push([found[0].id, next]) });
   assert.deepEqual(early, [["15", 25]]);
   // no early clips for a page that is not full
   early.length = 0;
-  lib.pageOf(clips, f({ page: 3 }), 10, () => early.push(true));
+  lib.pageOf(clips, f({ page: 3 }), 10, { early: () => early.push(true) });
   assert.deepEqual(early, []);
+  // all the clips that pass, also for a page after the last
+  const matched = [];
+  const late = lib.pageOf(clips, f({ page: 9, vmin: "22" }), 5, { matched });
+  assert.deepEqual(matched.map((c) => c.id), ["22", "23", "24", "25", "26", "27", "28", "29"]);
+  assert.deepEqual(ids(late), ["27", "28", "29"]);
+  // only the given test
+  const all = lib.pageOf(clips, f({ vmin: "100" }), 10, { test: () => true });
+  assert.equal(all.shown, 30);
   // no clips: one empty page
   const none = lib.pageOf(clips, f({ vmin: "100" }), 10);
   assert.deepEqual([none.clips, none.shown, none.page, none.last], [[], 0, 1, 1]);

@@ -138,10 +138,18 @@ let baseResults = [];
 const BASE_RESULTS = 2;
 
 /**
+ * The most clips in the title results of one base result (see
+ * titleSource), other than the newest result, which stays.
+ */
+const TITLE_BUDGET = 1_000_000;
+const TITLE_RESULTS = 16;
+
+/**
  * The clips of the sort of the filters that pass the filters other than
- * the title search (lib.baseFilter), in that order. A result stays until
- * the clips, the sort or these filters change, so that a change of the
- * title search examines only these clips.
+ * the title search (lib.baseFilter), in that order: {clips, titles}. A
+ * result stays until the clips, the sort or these filters change, so that
+ * a change of the title search examines only these clips. `titles` are
+ * the newest results of title searches in these clips (see titleSource).
  */
 function baseClips(f) {
   const list = sortedClips(f);
@@ -149,11 +157,34 @@ function baseClips(f) {
   let result = baseResults.find((r) => r.list === list && r.key === key);
   if (!result) {
     const test = lib.baseFilter(f);
-    result = { list, key, clips: test ? list.filter(test) : list };
+    result = { list, key, clips: test ? list.filter(test) : list, titles: [] };
   }
   baseResults = [result, ...baseResults.filter((r) => r !== result && r.list === list)];
   baseResults.length = Math.min(baseResults.length, BASE_RESULTS);
-  return result.clips;
+  return result;
+}
+
+/**
+ * The clips to search for the terms `query` (lib.parseQuery) in a base
+ * result: the smallest title result whose query `query` narrows
+ * (lib.narrows), else all the clips of the base result. So typing a word
+ * examines only the clips of the word before the last key.
+ */
+function titleSource(base, query) {
+  let source = base.clips;
+  for (const t of base.titles) {
+    if (t.clips.length < source.length && lib.narrows(query, t.query)) source = t.clips;
+  }
+  return source;
+}
+
+/** Keeps the result of a title search in a base result (see titleSource). */
+function keepTitle(base, query, clips) {
+  // a query with the same clips (narrows in the two directions) goes
+  const same = (t) => lib.narrows(query, t.query) && lib.narrows(t.query, query);
+  let sum = 0;
+  const older = base.titles.filter((t) => !same(t) && (sum += t.clips.length) <= TITLE_BUDGET);
+  base.titles = [{ query, clips }, ...older.slice(0, TITLE_RESULTS - 1)];
 }
 
 /** The clips whose keys prepareKeys did not make yet. */
@@ -709,14 +740,22 @@ function sendView() {
   }
   const total = state.clips.size;
   const base = baseClips(f);
+  const test = lib.titleFilter(f);
+  const query = lib.parseQuery(f.title);
+  const source = test ? titleSource(base, query) : base.clips;
   // only for new filters, not again while clips come
   const early = (clips, next) => {
-    if (seq !== sentSeq && base.length - next > EARLY_REST) {
+    if (seq !== sentSeq && source.length - next > EARLY_REST) {
       post({ type: "view", seq, partial: true, clips: clips.map(forPage) });
     }
   };
-  const test = lib.titleFilter(f) ?? (() => true);
-  const { clips, shown, page, last } = lib.pageOf(base, f, pageSize, early, test);
+  const matched = test ? [] : null;
+  const { clips, shown, page, last } = lib.pageOf(source, f, pageSize, {
+    early,
+    test: test ?? (() => true),
+    matched,
+  });
+  if (test) keepTitle(base, query, matched);
   renderTime = performance.now() - started;
   post({
     type: "view",
@@ -789,7 +828,12 @@ const methods = {
     if (suggestionCache.key !== key) {
       const test = lib.titleFilter(filters);
       const base = baseClips(filters);
-      const clips = test ? base.filter(test) : base;
+      let clips = base.clips;
+      if (test) {
+        const query = lib.parseQuery(filters.title);
+        clips = titleSource(base, query).filter(test);
+        keepTitle(base, query, clips);
+      }
       suggestionCache.entries = lib.suggestionEntries(clips, KINDS[kind].id, KINDS[kind].name);
       suggestionCache.key = key;
     }
