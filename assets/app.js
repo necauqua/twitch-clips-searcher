@@ -96,6 +96,15 @@ worker?.addEventListener("message", ({ data }) => {
   }
 });
 
+// The back-forward cache freezes the worker of a page that it keeps, also
+// in a transaction: then the IndexedDB of the other pages waits until that
+// page goes. A terminated worker ends its transactions and its fetch; a
+// page that comes back from the cache loads again, with a new worker.
+addEventListener("pagehide", () => worker?.terminate());
+addEventListener("pageshow", (e) => {
+  if (e.persisted) location.reload();
+});
+
 worker?.addEventListener("error", (e) => {
   if (workerAlive) return showError(`The client does not work: ${e.message}`);
   workerFailed();

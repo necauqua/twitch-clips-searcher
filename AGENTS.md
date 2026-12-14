@@ -71,7 +71,11 @@ https://clips.necauq.ua.
   it dims and the spinner after the sort links shows. A filter input
   sends the filters at once when the worker made the last view in less
   than 10 ms (its sort and filter), else after 100 ms. Enter or
-  Tab before the suggestions came accepts the first.
+  Tab before the suggestions came accepts the first. At `pagehide` it
+  terminates the worker: the back-forward cache (Firefox) freezes the
+  worker of a page that it keeps, also in a transaction, and then the
+  IndexedDB of all the other pages waits. A page that comes back from
+  that cache loads again.
 - `tests/bench.mjs` - the times of the filter and the sort for many
   clips (`node tests/bench.mjs`).
 - `tests/lib.test.mjs` - the tests of `lib.js` (`node --test`).
