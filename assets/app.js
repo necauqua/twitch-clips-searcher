@@ -6,8 +6,18 @@
 
 import * as lib from "lib";
 
-/** The time from the last change of a filter input to the new view. */
+/**
+ * The time from the last change of a filter input to the new view, when
+ * the last view was slow (see FAST_VIEW).
+ */
 const FILTER_DELAY = 100;
+
+/**
+ * A view that the worker makes in less time than this (the sort and the
+ * filter, in ms) is fast: the next filter input goes to the worker at
+ * once, without FILTER_DELAY.
+ */
+const FAST_VIEW = 10;
 
 /**
  * The time from a change of the filters to the dim cards and the spinner,
@@ -151,9 +161,16 @@ function sendView() {
   staleTimer = setTimeout(() => setStale(true, true), STALE_DELAY);
 }
 
-/** A new view after FILTER_DELAY, again from the start at each call. */
+/** The time of the worker for the last complete view (ms; see FAST_VIEW). */
+let viewTime = Infinity;
+
+/**
+ * A new view at once when the last view was fast, else after
+ * FILTER_DELAY, again from the start at each call.
+ */
 function sendViewAfterInput() {
   if (workerDead) return;
+  if (viewTime < FAST_VIEW) return sendView();
   // the filters changed: the cards and the views for the old filters are old
   state.sent++;
   $("cards").setAttribute("aria-busy", "true");
@@ -183,6 +200,7 @@ function showView(view) {
   clearTimeout(staleTimer);
   setStale(false, false);
   $("cards").removeAttribute("aria-busy");
+  viewTime = view.time;
   state.view = view;
   render();
 }
@@ -407,7 +425,7 @@ function writeUrl() {
 /**
  * Changes the filters; each change goes back to page 1 unless `keepPage`.
  * A change from the inputs (`input`) has its values in the form already,
- * and the view waits FILTER_DELAY.
+ * and the view can wait FILTER_DELAY (see sendViewAfterInput).
  */
 function setFilters(changes, { keepPage = false, input = false } = {}) {
   Object.assign(state.filters, changes);

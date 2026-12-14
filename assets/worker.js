@@ -24,7 +24,8 @@
 //
 // The messages to the page:
 // - {type: "view", seq, partial, streamer, total, shown, page, last, clips,
-//   names}: what the page shows for the filters of `seq` (see sendView). A
+//   names, time}: what the page shows for the filters of `seq` (see
+//   sendView); `time` is the time of the sort and the filter in ms. A
 //   partial view has only `clips`, before the end of the filter; a view
 //   without a streamer has only `streamer: null`. No view goes before the
 //   start has read the first clips of the streamer from the cache, or found
@@ -677,7 +678,7 @@ function sendView() {
   };
   if (!streamer) {
     sentSeq = seq;
-    return post({ type: "view", seq, partial: false, streamer: null });
+    return post({ type: "view", seq, partial: false, streamer: null, time: 0 });
   }
   const list = sortedClips(f);
   // only for new filters, not again while clips come
@@ -687,10 +688,12 @@ function sendView() {
     }
   };
   const { clips, shown, page, last } = lib.pageOf(list, f, pageSize, early);
+  renderTime = performance.now() - started;
   post({
     type: "view",
     seq,
     partial: false,
+    time: renderTime,
     streamer,
     total: list.length,
     shown,
@@ -703,7 +706,6 @@ function sendView() {
     },
   });
   sentSeq = seq;
-  renderTime = performance.now() - started;
 }
 
 // --- The functions of the page

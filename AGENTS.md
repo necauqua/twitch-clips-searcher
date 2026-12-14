@@ -56,9 +56,11 @@ https://clips.necauq.ua.
   its pills (`by:` clippers, `in:` categories; several of each kind: a
   clip must have one of them), the player and cache dialogs, the status.
   It shows only the view of its newest filters; while a view waits (also
-  during the input delay), `#cards` has `aria-busy`, and after 150 ms it dims and the spinner
-  after the sort links shows. A filter input sends the filters after
-  100 ms. Enter or Tab before the suggestions came accepts the first.
+  during the input delay), `#cards` has `aria-busy`, and after 150 ms
+  it dims and the spinner after the sort links shows. A filter input
+  sends the filters at once when the worker made the last view in less
+  than 10 ms (its sort and filter), else after 100 ms. Enter or
+  Tab before the suggestions came accepts the first.
 - `tests/bench.mjs` - the times of the filter and the sort for many
   clips (`node tests/bench.mjs`).
 - `tests/lib.test.mjs` - the tests of `lib.js` (`node --test`).
