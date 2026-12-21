@@ -43,6 +43,7 @@ deploy:
     podman build \
         --build-arg CLIPSEARCH_COMMIT="$commit" \
         --build-arg CLIPSEARCH_GIT_COMMIT_URL="{{commit_url}}" \
+        --build-arg CLIPSEARCH_PUBLIC_URL="{{url}}" \
         -t "{{image}}" .
 
     # the root shell of the server is fish, so the scripts go to bash

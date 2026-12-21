@@ -1,7 +1,11 @@
-//! The routes: the page of a streamer, the clip stream, the assets and the
-//! health check.
+//! The routes: the page of a streamer, the clip stream, the assets, the
+//! files for the search engines and the health check.
 
-use std::{convert::Infallible, sync::Arc, time::Instant};
+use std::{
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Router,
@@ -13,14 +17,16 @@ use axum::{
     routing::get,
 };
 use chrono::Utc;
+use reqwest::Url;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
 use crate::{
     fetch::{self, Event},
-    page::{self, APP, LIB, STYLE, WORKER},
-    twitch::Twitch,
+    page::{self, APP, FAVICON, LIB, STYLE, Site, WORKER},
+    preview::{Filters, Names, Preview},
+    twitch::{Twitch, User},
 };
 
 /// The time when Twitch started clips (May 2016): no clip is older.
@@ -28,6 +34,11 @@ pub const CLIPS_EPOCH: i64 = 1_462_060_800;
 
 /// The most time ranges of one request to `/api/clips`.
 const MAX_RANGES: usize = 64;
+
+/// The longest wait of a page for the names and the picture of its link
+/// preview. A lookup that takes longer continues, and its names go into
+/// the caches for the next requests.
+const PREVIEW_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,6 +48,21 @@ pub struct AppState {
     /// The base URL of the GoatCounter site, without a trailing `/`. Without
     /// it, the pages have no analytics script.
     pub goatcounter_url: Option<Arc<str>>,
+    /// The URL of the site (see [`Config::public_url`](crate::Config)).
+    pub public_url: Option<Arc<Url>>,
+}
+
+impl AppState {
+    fn site(&self) -> Site<'_> {
+        Site {
+            public_url: self.public_url.as_deref(),
+            goatcounter: self.goatcounter_url.as_deref(),
+        }
+    }
+
+    fn home(&self) -> Preview {
+        Preview::home(self.public_url.as_deref())
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -45,6 +71,13 @@ pub fn router(state: AppState) -> Router {
         .route("/{login}", get(streamer))
         .route("/api/clips/{login}", get(clips))
         .route("/health", get(|| async { "ok" }))
+        .route("/robots.txt", get(robots))
+        .route("/sitemap.xml", get(sitemap))
+        .route(
+            "/favicon.ico",
+            get(|| async { Redirect::temporary(FAVICON.path()) }),
+        )
+        .merge(FAVICON.into_router())
         .merge(STYLE.into_router())
         .merge(LIB.into_router())
         .merge(APP.into_router())
@@ -70,9 +103,8 @@ struct IndexQuery {
 /// The start page. The fetch form sends `?user=`, which goes to the page of
 /// that streamer.
 async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
-    let goatcounter = state.goatcounter_url.as_deref();
     let Some(user) = query.user else {
-        return page::page(None, None, goatcounter).into_response();
+        return page::page(None, None, &state.home(), state.site()).into_response();
     };
     // also take `@login` and a link to the channel
     let user = user.trim();
@@ -88,24 +120,31 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
         };
         (
             StatusCode::BAD_REQUEST,
-            page::page(None, Some(error), goatcounter),
+            page::page(None, Some(error), &state.home(), state.site()),
         )
             .into_response()
     }
 }
 
+#[derive(Deserialize)]
+struct StreamerQuery {
+    /// The filters (see `encodeFilters` in `lib.js`).
+    f: Option<String>,
+}
+
 /// The page of a streamer, at its login in lowercase. The client shows its
-/// cached clips and fetches the new ones.
+/// cached clips and fetches the new ones. Its link preview tells the
+/// filters of `f`.
 async fn streamer(
     State(state): State<AppState>,
     Path(login): Path<String>,
+    Query(query): Query<StreamerQuery>,
     request: Request,
 ) -> Response {
-    let goatcounter = state.goatcounter_url.as_deref();
     if !valid_login(&login) {
         return (
             StatusCode::NOT_FOUND,
-            page::page(None, Some("Invalid username"), goatcounter),
+            page::page(None, Some("Invalid username"), &state.home(), state.site()),
         )
             .into_response();
     }
@@ -118,7 +157,110 @@ async fn streamer(
             .unwrap_or_default();
         return Redirect::permanent(&format!("/{lower}{query}")).into_response();
     }
-    page::page(Some(&login), None, goatcounter).into_response()
+    let f = query.f.as_deref();
+    let filters = Filters::decode(f.unwrap_or_default());
+    let (user, names) = preview_lookup(state.twitch.clone(), &login, &filters).await;
+    let preview = Preview::streamer(
+        &login,
+        f,
+        user.as_ref(),
+        &names,
+        state.public_url.as_deref(),
+    );
+    page::page(Some(&login), None, &preview, state.site()).into_response()
+}
+
+/// The streamer and the names of the first categories and clippers of the
+/// filters, for the link preview, from the caches or from Twitch. It waits
+/// at most [`PREVIEW_WAIT`]; after a failure or after that time, the
+/// result is empty.
+async fn preview_lookup(
+    twitch: Arc<Twitch>,
+    login: &str,
+    filters: &Filters,
+) -> (Option<User>, Names) {
+    let login = login.to_owned();
+    let categories: Vec<String> = filters
+        .named_categories()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let clippers: Vec<String> = filters
+        .named_clippers()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let lookup = tokio::spawn(async move {
+        let categories: Vec<_> = categories.iter().map(String::as_str).collect();
+        let clippers: Vec<_> = clippers.iter().map(String::as_str).collect();
+        let (user, games, clippers) = tokio::join!(
+            twitch.cached_user(&login),
+            async {
+                if categories.is_empty() {
+                    return Ok(Default::default());
+                }
+                twitch.game_names(&categories).await
+            },
+            async {
+                if clippers.is_empty() {
+                    return Ok(Default::default());
+                }
+                twitch.display_names(&clippers).await
+            },
+        );
+        let names = Names {
+            categories: or_default(games, &login, "game"),
+            clippers: or_default(clippers, &login, "clipper"),
+        };
+        (or_default(user, &login, "user"), names)
+    });
+    match tokio::time::timeout(PREVIEW_WAIT, lookup).await {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "preview lookup failed");
+            Default::default()
+        }
+        Err(_) => Default::default(),
+    }
+}
+
+/// The value of the result, or the default after a failure (which goes into
+/// the log).
+fn or_default<T: Default>(result: eyre::Result<T>, login: &str, what: &str) -> T {
+    result
+        .inspect_err(|e| tracing::warn!(error = %e, login, "preview: the {what} lookup failed"))
+        .unwrap_or_default()
+}
+
+/// The rules for the crawlers: all the pages, but not the clip stream
+/// (a page of a streamer that a crawler renders must not use the rate
+/// limit of Twitch).
+async fn robots(State(state): State<AppState>) -> Response {
+    let mut body = "User-agent: *\nDisallow: /api/\n".to_owned();
+    if let Some(url) = state
+        .public_url
+        .as_deref()
+        .and_then(|u| u.join("/sitemap.xml").ok())
+    {
+        body += &format!("\nSitemap: {url}\n");
+    }
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+}
+
+/// The sitemap: only the home page, which is the only page for the search
+/// engines (see [`page::page`]). Without the public URL, there is none.
+async fn sitemap(State(state): State<AppState>) -> Response {
+    let Some(url) = state.public_url.as_deref().and_then(|u| u.join("/").ok()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let url = maud::html! { (url.as_str()) };
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\
+         <url><loc>{}</loc></url></urlset>\n",
+        url.into_string()
+    );
+    ([(header::CONTENT_TYPE, "application/xml")], body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -234,19 +376,32 @@ mod tests {
 
     use super::*;
 
-    fn app() -> Router {
+    fn app(public_url: Option<&str>) -> Router {
         router(AppState {
-            twitch: Arc::new(Twitch::new("id".into(), "secret".into()).unwrap()),
+            twitch: Arc::new(Twitch::offline()),
             max_clips: 1000,
             goatcounter_url: None,
+            public_url: public_url.map(|url| Arc::new(Url::parse(url).unwrap())),
         })
     }
 
+    /// The response of the server without a public URL.
     async fn get(uri: &str) -> Response {
-        app()
+        get_from(None, uri).await
+    }
+
+    async fn get_from(public_url: Option<&str>, uri: &str) -> Response {
+        app(public_url)
             .oneshot(Request::get(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    async fn text(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
     }
 
     fn location(response: &Response) -> &str {
@@ -286,8 +441,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_streamer_page_does_not_need_twitch() {
+        // the lookup of the preview fails at once (offline)
+        let response = get("/forsen?f=g1,2c3sV~funny").await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_crawlers_do_not_get_the_clip_stream() {
+        let response = get_from(Some("https://clips.example.com"), "/robots.txt").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let robots = text(response).await;
+        let rules: Vec<_> = robots.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            rules,
+            [
+                "User-agent: *",
+                "Disallow: /api/",
+                "Sitemap: https://clips.example.com/sitemap.xml",
+            ]
+        );
+        // without the public URL, there is no sitemap
+        assert!(!text(get("/robots.txt").await).await.contains("Sitemap"));
+    }
+
+    #[tokio::test]
+    async fn the_sitemap_has_only_the_home_page() {
+        assert_eq!(get("/sitemap.xml").await.status(), StatusCode::NOT_FOUND);
+        let response = get_from(Some("https://clips.example.com/"), "/sitemap.xml").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sitemap = text(response).await;
+        let locs: Vec<_> = sitemap.match_indices("<loc>").collect();
+        assert_eq!(locs.len(), 1);
+        assert!(sitemap.contains("<loc>https://clips.example.com/</loc>"));
+    }
+
+    #[tokio::test]
+    async fn the_favicon_ico_goes_to_the_icon() {
+        let response = get("/favicon.ico").await;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(location(&response), FAVICON.path());
+    }
+
+    #[tokio::test]
     async fn the_assets_are_served() {
-        for asset in [&STYLE, &LIB, &APP, &WORKER] {
+        for asset in [&FAVICON, &STYLE, &LIB, &APP, &WORKER] {
             let response = get(asset.path()).await;
             assert_eq!(response.status(), StatusCode::OK, "{}", asset.path());
         }

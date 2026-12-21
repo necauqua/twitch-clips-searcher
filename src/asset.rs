@@ -27,6 +27,7 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 pub const CSS: &str = "text/css";
 pub const JS: &str = "text/javascript";
+pub const SVG: &str = "image/svg+xml";
 
 /// A static file at a content-addressed path. It makes its content and its
 /// path on first use, so that it can be a `static`.

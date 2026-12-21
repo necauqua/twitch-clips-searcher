@@ -6,8 +6,12 @@
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use pinkie::css;
+use reqwest::Url;
 
-use crate::asset::{self, Asset};
+use crate::{
+    asset::{self, Asset},
+    preview::{Preview, SITE_NAME},
+};
 
 /// The URL of the source code, in the header.
 pub const SOURCE_URL: &str = "https://github.com/necauqua/twitch-clips-searcher";
@@ -183,6 +187,11 @@ pub static WORKER: Asset = Asset::new("worker", "js", asset::JS, || {
         .into()
 });
 
+/// The icon of the site.
+pub static FAVICON: Asset = Asset::new("favicon", "svg", asset::SVG, || {
+    include_bytes!("../assets/favicon.svg").into()
+});
+
 fn minify(css: &str) -> Result<String, String> {
     let mut sheet = StyleSheet::parse(css, ParserOptions::default()).map_err(|e| e.to_string())?;
     sheet
@@ -197,14 +206,45 @@ fn minify(css: &str) -> Result<String, String> {
     Ok(out.code)
 }
 
+/// The configuration of the site that the pages use.
+#[derive(Clone, Copy, Default)]
+pub struct Site<'a> {
+    /// The URL of the site; without it, the pages have no canonical URL.
+    pub public_url: Option<&'a Url>,
+    /// The base URL of the GoatCounter site; with it, the pages have its
+    /// count script.
+    pub goatcounter: Option<&'a str>,
+}
+
 /// The page, for a streamer (its login) or without one. `error` is a
-/// message under the fetch form. `goatcounter` is the base URL of the
-/// GoatCounter site; with it, the page has its count script.
-pub fn page(login: Option<&str>, error: Option<&str>, goatcounter: Option<&str>) -> Markup {
+/// message under the fetch form. `preview` is the link preview (Open
+/// Graph).
+///
+/// Search engines index only the home page without an error: the pages of
+/// the streamers have the same text, and their clips come only from the
+/// scripts. Thus the other pages have `noindex`, and only the home page
+/// has a canonical URL.
+pub fn page(login: Option<&str>, error: Option<&str>, preview: &Preview, site: Site) -> Markup {
     let title = match login {
-        Some(login) => format!("{login} - Twitch Clips Searcher"),
-        None => "Twitch Clips Searcher".to_owned(),
+        Some(login) => format!("{login} - {SITE_NAME}"),
+        None => preview.title.clone(),
     };
+    let index = login.is_none() && error.is_none();
+    let canonical = site
+        .public_url
+        .filter(|_| index)
+        .and_then(|url| url.join("/").ok());
+    // the name of the site in the search results
+    let website = canonical.as_ref().map(|url| {
+        serde_json::json!({
+            "@context": "https://schema.org",
+            "@type": "WebSite",
+            "name": SITE_NAME,
+            "url": url.as_str(),
+        })
+        .to_string()
+        .replace("</", "<\\/")
+    });
     let import_map = format!(
         r#"{{"imports":{{"lib":"{}","worker":"{}"}}}}"#,
         LIB.path(),
@@ -224,10 +264,33 @@ pub fn page(login: Option<&str>, error: Option<&str>, goatcounter: Option<&str>)
                 meta name="color-scheme" content="light dark";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) }
+                meta name="description" content=(preview.description);
+                @if !index {
+                    meta name="robots" content="noindex";
+                }
+                @if let Some(url) = &canonical {
+                    link rel="canonical" href=(url.as_str());
+                }
+                link rel="icon" type="image/svg+xml" href=(FAVICON);
+                meta property="og:site_name" content=(SITE_NAME);
+                meta property="og:type" content="website";
+                meta property="og:title" content=(preview.title);
+                meta property="og:description" content=(preview.description);
+                @if let Some(url) = &preview.url {
+                    meta property="og:url" content=(url);
+                }
+                @if let Some((image, alt)) = &preview.image {
+                    meta property="og:image" content=(image);
+                    meta property="og:image:alt" content=(alt);
+                }
+                meta name="twitter:card" content="summary";
+                @if let Some(website) = website {
+                    script type="application/ld+json" { (PreEscaped(website)) }
+                }
                 link rel="stylesheet" href=(STYLE);
                 script type="importmap" { (PreEscaped(import_map)) }
                 script type="module" src=(APP) {}
-                @if let Some(url) = goatcounter {
+                @if let Some(url) = site.goatcounter {
                     script data-goatcounter=(format!("{url}/count")) async src=(format!("{url}/count.js")) {}
                 }
             }
@@ -270,10 +333,14 @@ fn navbar() -> Markup {
         margin-bottom: 1rem;
 
         .brand {
-            margin-right: auto;
+            margin: 0 auto 0 0;
             padding: 0.3125rem 0;
-            color: var(--emphasis);
             font-size: 1.25rem;
+            font-weight: normal;
+            line-height: inherit;
+        }
+        .brand a {
+            color: var(--emphasis);
             text-decoration: none;
         }
         .source {
@@ -288,8 +355,8 @@ fn navbar() -> Markup {
         }
     };
     html! {
-        nav .(style) {
-            a.brand href="/" { "Twitch Clips Searcher" }
+        header .(style) {
+            h1.brand { a href="/" { (SITE_NAME) } }
             a.source target="_blank" rel="noopener noreferrer" href=(SOURCE_URL) {
                 (PreEscaped(GITHUB_MARK)) "Source"
             }

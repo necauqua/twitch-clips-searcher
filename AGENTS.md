@@ -12,8 +12,13 @@ https://clips.necauq.ua.
 - `src/lib.rs` - `Config`. The optional `CLIPSEARCH_GOATCOUNTER_URL` (the
   base URL of a GoatCounter site) adds its `count.js` to the `head` of the
   pages; without it (development, tests) there is no analytics script.
+  The optional `CLIPSEARCH_PUBLIC_URL` (the URL of the site) gives the
+  absolute URLs: the canonical URL, `og:url`, the sitemap; without it,
+  the pages do not have them and `/sitemap.xml` is a 404.
 - `src/twitch.rs` - the Helix client (app access token, 401/429/5xx
-  handling, the cache of the game names) and `Clip`, the short form of a
+  handling, the cache of the game names, the caches of the page previews:
+  users by login and display names by id, 1 hour, at most 10,000 each)
+  and `Clip`, the short form of a
   clip that the clients get and keep. All the clients share the rate limit
   of the app token (800 requests a minute): all the requests go through one
   FIFO semaphore (8 at the same time), and all of them wait for the reset
@@ -23,13 +28,29 @@ https://clips.necauq.ua.
   Twitch with the cap of 1000 clips.
 - `src/routes.rs` - `/` (the fetch form, `?user=` redirects to
   `/{login}`), `/{login}` (the page of a streamer, lowercase),
-  `/api/clips/{login}` (the NDJSON stream), `/health`, the assets.
+  `/api/clips/{login}` (the NDJSON stream), `/health`, the assets,
+  `/robots.txt` (no `/api/`: a crawler that renders a page of a
+  streamer must not use the rate limit of Twitch), `/sitemap.xml` (only
+  `/`), `/favicon.ico` (a redirect to the SVG icon). The page of a
+  streamer waits at most 1 s (`PREVIEW_WAIT`) for the Twitch lookups of
+  its preview; a slower lookup continues and fills the caches. The tests
+  use `Twitch::offline()`, of which each request fails at once.
+- `src/preview.rs` - the link previews (Open Graph). The preview of a
+  streamer has the display name and the profile picture, the title search
+  in its title, and the other filters of `f` in its description (`Filters`
+  reads `f` like `lib.decodeFilters`: a change of the format changes
+  both). It names the first 3 categories and clippers, and counts the
+  others.
 - `src/page.rs` - the page (maud) and the CSS (`GLOBAL_CSS` and the
   `css!` blocks of pinkie). The look copies Bootstrap 5 (the original used
   it from a CDN), light and dark from the system preference. A worker
   does not use the import map of the page, so `WORKER` puts the path of
   `lib.js` into the `import` of `worker.js`; the page gets the worker
-  path from its import map (`import.meta.resolve`).
+  path from its import map (`import.meta.resolve`). Search engines index
+  only `/`: the pages of the streamers have the same text (the clips come
+  from the scripts), so they and the error pages have `noindex`, and only
+  `/` has a canonical URL and the `WebSite` JSON-LD (the site name in the
+  results). All the pages have the Open Graph tags.
 - `src/asset.rs` - the static files at content-addressed paths.
 - `assets/lib.js` - the functions of the client without the DOM,
   IndexedDB or messages: the filters and their compact form in the `f`
@@ -127,7 +148,10 @@ https://clips.necauq.ua.
 ## Conventions
 
 - Run cargo in the sandbox with `CARGO_TARGET_DIR=target/sandbox` (the
-  toolchain of the sandbox is different from the toolchain of the host).
+  toolchain of the sandbox is different from the toolchain of the host),
+  with `.devenv/profile/bin` first in `PATH` when direnv did not load the
+  devenv: the rustc of rustup cannot load the proc macros that the `cc`
+  of nix links (`can't find crate for pinkie_macros`, a newer glibc).
 - Never write a test that only renders a page and looks for its text or
   markup. Test behavior: the fetch logic, the routes (status, redirects),
   and the pure JS.
@@ -164,7 +188,9 @@ https://clips.necauq.ua.
   `.jj`, so `just deploy` gives the commit id of `@-` (with `-dirty` when
   `@` is not empty) as the build arg `CLIPSEARCH_COMMIT`, and the start of
   the URL of a commit as `CLIPSEARCH_GIT_COMMIT_URL`; the footer shows the
-  commit, a link when it has the URL, and `dev` without the commit. The stream sends `X-Accel-Buffering: no`, so that a
+  commit, a link when it has the URL, and `dev` without the commit. It
+  also gives its `url` as `CLIPSEARCH_PUBLIC_URL`, which the image keeps
+  in its environment. The stream sends `X-Accel-Buffering: no`, so that a
   reverse proxy (nginx) does not buffer it.
 - Do not write internal details of the infrastructure (host names, other
   projects, machine names) into this repository.

@@ -37,6 +37,11 @@ RUN apt-get update \
 
 COPY --from=build /clipsearch /usr/local/bin/clipsearch
 
+# the URL of the site (`just deploy` gives it), for the canonical URL, the
+# link previews and the sitemap; the config of the container can replace it
+ARG CLIPSEARCH_PUBLIC_URL
+ENV CLIPSEARCH_PUBLIC_URL=$CLIPSEARCH_PUBLIC_URL
+
 ENV CLIPSEARCH_LISTEN_ADDR=0.0.0.0:8080
 
 EXPOSE 8080

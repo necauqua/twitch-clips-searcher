@@ -28,6 +28,13 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest wait for the rate limit of Twitch to reset.
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 
+/// The time that the caches of the page previews keep an answer of
+/// Twitch.
+const PREVIEW_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// The most entries of each cache of the page previews.
+const PREVIEW_CACHE_SIZE: usize = 10_000;
+
 /// The number of tries of a request that fails with a 5xx status.
 const TRIES: u32 = 3;
 
@@ -46,6 +53,12 @@ pub struct Twitch {
     token: Mutex<Option<AppToken>>,
     /// The names of the games (categories) by id, for all requests.
     games: RwLock<HashMap<String, String>>,
+    /// The users by login, for the page previews (`None`: no such user).
+    users: std::sync::Mutex<Cache<Option<User>>>,
+    /// The display names of the users by id, for the page previews.
+    names: std::sync::Mutex<Cache<String>>,
+    /// Each request fails at once, without the network (for the tests).
+    offline: bool,
     /// The permits of the requests to Helix (see [`MAX_IN_FLIGHT`]).
     permits: Semaphore,
     /// No request to Helix starts before this time (see [`pause_for`]).
@@ -82,6 +95,49 @@ pub struct User {
     pub login: String,
     pub display_name: String,
     pub created_at: DateTime<Utc>,
+    /// The URL of the profile picture (300×300). Only the page previews
+    /// use it, thus the clients do not get it.
+    #[serde(default, skip_serializing)]
+    pub profile_image_url: String,
+}
+
+/// The display name of a user, from a lookup by id.
+#[derive(Deserialize)]
+struct UserName {
+    id: String,
+    display_name: String,
+}
+
+/// Values by key, each for [`PREVIEW_CACHE_TTL`], at most
+/// [`PREVIEW_CACHE_SIZE`] of them.
+struct Cache<V> {
+    entries: HashMap<String, (Instant, V)>,
+}
+
+impl<V: Clone> Cache<V> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        let (added, value) = self.entries.get(key)?;
+        (added.elapsed() < PREVIEW_CACHE_TTL).then(|| value.clone())
+    }
+
+    /// Adds the value. When the cache is full, it removes the old values
+    /// first, and all the values when that is not sufficient.
+    fn insert(&mut self, key: String, value: V) {
+        if self.entries.len() >= PREVIEW_CACHE_SIZE {
+            self.entries
+                .retain(|_, (added, _)| added.elapsed() < PREVIEW_CACHE_TTL);
+            if self.entries.len() >= PREVIEW_CACHE_SIZE {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(key, (Instant::now(), value));
+    }
 }
 
 #[derive(Deserialize)]
@@ -155,9 +211,21 @@ impl Twitch {
             client_secret,
             token: Mutex::new(None),
             games: RwLock::default(),
+            users: std::sync::Mutex::new(Cache::new()),
+            names: std::sync::Mutex::new(Cache::new()),
+            offline: false,
             permits: Semaphore::new(MAX_IN_FLIGHT),
             paused_until: std::sync::Mutex::new(None),
         })
+    }
+
+    /// A client of which each request fails at once, for the tests.
+    #[cfg(test)]
+    pub fn offline() -> Self {
+        Self {
+            offline: true,
+            ..Self::new(String::new(), String::new()).expect("a client")
+        }
     }
 
     /// Waits while the requests are paused for the rate limit.
@@ -218,6 +286,9 @@ impl Twitch {
     /// A GET request to Helix. It gets a new token after a 401, tries again
     /// after a 429 (when the rate limit resets) and after a 5xx.
     async fn get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T> {
+        if self.offline {
+            bail!("twitch {endpoint}: offline");
+        }
         let mut renewed = false;
         let mut tries = 0;
         loop {
@@ -261,6 +332,48 @@ impl Twitch {
     pub async fn user(&self, login: &str) -> Result<Option<User>> {
         let users: Data<User> = self.get("users", &[("login", login)]).await?;
         Ok(users.data.into_iter().next())
+    }
+
+    /// The user with this login, if there is one, from the cache of the
+    /// page previews or from Twitch.
+    pub async fn cached_user(&self, login: &str) -> Result<Option<User>> {
+        if let Some(user) = self.users.lock().expect("not poisoned").get(login) {
+            return Ok(user);
+        }
+        let user = self.user(login).await?;
+        self.users
+            .lock()
+            .expect("not poisoned")
+            .insert(login.to_owned(), user.clone());
+        Ok(user)
+    }
+
+    /// The display names of the users with these ids (at most 100), from
+    /// the cache of the page previews or from Twitch. An id that Twitch
+    /// does not know is not in the result.
+    pub async fn display_names(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
+        let mut names = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let cache = self.names.lock().expect("not poisoned");
+            for &id in ids {
+                match cache.get(id) {
+                    Some(name) => {
+                        names.insert(id.to_owned(), name);
+                    }
+                    None => missing.push(("id", id)),
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let found: Data<UserName> = self.get("users", &missing).await?;
+            let mut cache = self.names.lock().expect("not poisoned");
+            for user in found.data {
+                cache.insert(user.id.clone(), user.display_name.clone());
+                names.insert(user.id, user.display_name);
+            }
+        }
+        Ok(names)
     }
 
     /// The names of the games with these ids, from the cache or from
