@@ -2,15 +2,32 @@
 //! passes the filters of a link. The filters are the ones of `lib.js`
 //! (`parseQuery`, `clipFilter`): a change there changes this too.
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 use chrono::NaiveDateTime;
 use eyre::Result;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{OnceCell, Semaphore};
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
-use crate::{fetch::ClipSource, preview::Filters, routes::CLIPS_EPOCH, twitch::Clip};
+use crate::{
+    fetch::ClipSource,
+    preview::Filters,
+    routes::CLIPS_EPOCH,
+    twitch::{Cache, Clip},
+};
 
 /// The most pages (of 100 clips) that a search examines. Twitch gives
 /// about this many for one query.
 const MAX_PAGES: usize = 10;
+
+/// The most searches at the same time. Each one sends its requests one
+/// after the other (about 0.3 s each), so together they use at most about
+/// half of the rate limit of Twitch, which the clip streams share.
+const MAX_SEARCHES: usize = 2;
 
 /// The filters of a link that select clips (not the sort and the page).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -110,6 +127,92 @@ impl Search {
     }
 }
 
+/// The clips of the link previews, from a cache or from a search.
+pub struct TopClips {
+    /// The results (`None`: no clip found), by the hash of the broadcaster
+    /// and the search (a search can be long).
+    cache: Mutex<Cache<Option<TopClip>>>,
+    /// The searches that run now, by the same key. A result goes into the
+    /// cache before its search goes away from here.
+    running: Mutex<HashMap<String, Arc<OnceCell<Option<TopClip>>>>>,
+    /// The permits of the searches (see [`MAX_SEARCHES`]).
+    permits: Semaphore,
+}
+
+impl TopClips {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(Cache::new()),
+            running: Mutex::default(),
+            permits: Semaphore::new(MAX_SEARCHES),
+        }
+    }
+
+    /// The result of [`Search::top_clip`], from the cache, from the same
+    /// search when it runs now, or from a new search. There is no new
+    /// search, and no clip, while [`MAX_SEARCHES`] others run or while the
+    /// requests are paused for the rate limit. A failure goes into the log
+    /// and not into the cache.
+    pub async fn get(
+        &self,
+        source: &impl ClipSource,
+        broadcaster_id: &str,
+        search: &Search,
+        now: i64,
+    ) -> Option<TopClip> {
+        let key = format!(
+            "{:x}",
+            Sha256::digest(format!("{broadcaster_id} {search:?}"))
+        );
+        let (cell, permit) = {
+            let mut running = self.running.lock().expect("not poisoned");
+            if let Some(clip) = self.cache.lock().expect("not poisoned").get(&key) {
+                return clip;
+            }
+            if let Some(cell) = running.get(&key) {
+                (cell.clone(), None)
+            } else {
+                if source.rate_limit_wait().is_some() {
+                    return None;
+                }
+                let permit = self.permits.try_acquire().ok()?;
+                let cell = Arc::new(OnceCell::new());
+                running.insert(key.clone(), cell.clone());
+                (cell, Some(permit))
+            }
+        };
+        let clip = cell
+            .get_or_init(|| async {
+                match search.top_clip(source, broadcaster_id, now).await {
+                    Ok(clip) => {
+                        self.cache
+                            .lock()
+                            .expect("not poisoned")
+                            .insert(key.clone(), clip.clone());
+                        clip
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, broadcaster_id, "preview: the clip search failed");
+                        None
+                    }
+                }
+            })
+            .await
+            .clone();
+        // the call that started the search also ends it
+        if permit.is_some() {
+            self.running.lock().expect("not poisoned").remove(&key);
+        }
+        clip
+    }
+}
+
+impl Default for TopClips {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The Unix time of a date of the `f` parameter (`YYYYMMDD` or
 /// `YYYYMMDDhhmm`) in UTC; `None` when there is no such date.
 fn unix(compact: &str) -> Option<i64> {
@@ -162,8 +265,8 @@ fn parse_query(text: &str) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
     };
 
     use super::*;
@@ -176,6 +279,10 @@ mod tests {
         clips: Vec<Clip>,
         endless: bool,
         pages: AtomicUsize,
+        /// Each page fails.
+        broken: bool,
+        /// The requests are paused for the rate limit.
+        paused: bool,
     }
 
     impl Fake {
@@ -185,6 +292,8 @@ mod tests {
                 clips,
                 endless: false,
                 pages: AtomicUsize::new(0),
+                broken: false,
+                paused: false,
             }
         }
     }
@@ -198,6 +307,10 @@ mod tests {
             cursor: Option<&str>,
         ) -> Result<Page> {
             self.pages.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if self.broken {
+                eyre::bail!("broken");
+            }
             let offset: usize = cursor.map_or(0, |c| c.parse().unwrap());
             let found: Vec<_> = self
                 .clips
@@ -218,6 +331,10 @@ mod tests {
 
         async fn game_names(&self, _: &[&str]) -> Result<HashMap<String, String>> {
             Ok(HashMap::new())
+        }
+
+        fn rate_limit_wait(&self) -> Option<Duration> {
+            self.paused.then_some(Duration::from_secs(10))
         }
     }
 
@@ -266,7 +383,7 @@ mod tests {
         assert_eq!(exclude, ["fail", "no no", "-c"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn finds_the_most_viewed_clip_that_passes() {
         let mut other = clip("funny other", 40);
         other.game = String::new();
@@ -300,7 +417,7 @@ mod tests {
         assert_eq!(top(&fake, "a20240101b20230101").await, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn examines_the_next_pages_up_to_the_limit() {
         let mut clips: Vec<_> = (0..250).map(|i| clip("boring", 1000 + i)).collect();
         clips.push(clip("funny", 1));
@@ -312,5 +429,67 @@ mod tests {
         fake.pages = AtomicUsize::new(0);
         assert_eq!(top(&fake, "~nothing").await, None);
         assert_eq!(fake.pages.load(Ordering::Relaxed), MAX_PAGES);
+    }
+
+    async fn get(clips: &TopClips, fake: &Fake, f: &str) -> Option<String> {
+        let search = search(f).expect("a search");
+        clips.get(fake, "1", &search, NOW).await.map(|c| c.title)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_same_search_runs_once() {
+        let fake = Fake::new(vec![clip("funny", 1)]);
+        let clips = TopClips::new();
+        let found = tokio::join!(
+            get(&clips, &fake, "~funny"),
+            get(&clips, &fake, "~funny"),
+            get(&clips, &fake, "sV~funny"),
+            get(&clips, &fake, "~funny"),
+        );
+        let funny = || Some("funny".to_owned());
+        assert_eq!(found, (funny(), funny(), funny(), funny()));
+        // later, from the cache
+        assert_eq!(get(&clips, &fake, "~funny").await, funny());
+        assert_eq!(fake.pages.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_more_searches_than_the_limit_run() {
+        let fake = Fake::new(vec![clip("a b c", 1)]);
+        let clips = TopClips::new();
+        let (a, b, c) = tokio::join!(
+            get(&clips, &fake, "~a"),
+            get(&clips, &fake, "~b"),
+            get(&clips, &fake, "~c"),
+        );
+        assert!(a.is_some() && b.is_some());
+        assert_eq!(c, None);
+        assert_eq!(fake.pages.load(Ordering::Relaxed), MAX_SEARCHES);
+        // the skipped search is not in the cache, and it runs now
+        assert!(get(&clips, &fake, "~c").await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_search_starts_in_a_pause_of_the_rate_limit() {
+        let mut fake = Fake::new(vec![clip("a b", 1)]);
+        let clips = TopClips::new();
+        assert!(get(&clips, &fake, "~a").await.is_some());
+        fake.paused = true;
+        assert_eq!(get(&clips, &fake, "~b").await, None);
+        assert_eq!(fake.pages.load(Ordering::Relaxed), 1);
+        // the cache does not need Twitch
+        assert!(get(&clips, &fake, "~a").await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_search_runs_again_later() {
+        let mut fake = Fake::new(vec![clip("a", 1)]);
+        fake.broken = true;
+        let clips = TopClips::new();
+        for _ in 0..=MAX_SEARCHES {
+            assert_eq!(get(&clips, &fake, "~a").await, None);
+        }
+        fake.broken = false;
+        assert!(get(&clips, &fake, "~a").await.is_some());
     }
 }

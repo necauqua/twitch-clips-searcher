@@ -51,7 +51,10 @@ https://clips.necauq.ua.
   the at most 1000 most viewed clips of the time range (one query, sorted
   by views). It copies `parseQuery` and `clipFilter` of `lib.js`: a
   change of these changes both. The dates are in UTC here, because the
-  time zone of the link is not known.
+  time zone of the link is not known. `TopClips` keeps the results and
+  protects the rate limit: the same search at the same time runs once, at
+  most 2 searches run (`MAX_SEARCHES`), and none starts while the requests
+  are paused for the rate limit; a skipped search gives no clip.
 - `src/page.rs` - the page (maud) and the CSS (`GLOBAL_CSS` and the
   `css!` blocks of pinkie). The look copies Bootstrap 5 (the original used
   it from a CDN), light and dark from the system preference. A worker

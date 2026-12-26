@@ -15,12 +15,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use eyre::{Result, bail, eyre};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::{
     fetch::{ClipSource, Page},
-    search::{Search, TopClip},
+    search::{Search, TopClip, TopClips},
 };
 
 const HELIX: &str = "https://api.twitch.tv/helix";
@@ -61,9 +60,8 @@ pub struct Twitch {
     users: std::sync::Mutex<Cache<Option<User>>>,
     /// The display names of the users by id, for the page previews.
     names: std::sync::Mutex<Cache<String>>,
-    /// The clips of the page previews (`None`: no clip found), by the hash
-    /// of the broadcaster and the search (a search can be long).
-    top_clips: std::sync::Mutex<Cache<Option<TopClip>>>,
+    /// The clips of the page previews.
+    top_clips: TopClips,
     /// Each request fails at once, without the network (for the tests).
     offline: bool,
     /// The permits of the requests to Helix (see [`MAX_IN_FLIGHT`]).
@@ -117,25 +115,25 @@ struct UserName {
 
 /// Values by key, each for [`PREVIEW_CACHE_TTL`], at most
 /// [`PREVIEW_CACHE_SIZE`] of them.
-struct Cache<V> {
+pub(crate) struct Cache<V> {
     entries: HashMap<String, (Instant, V)>,
 }
 
 impl<V: Clone> Cache<V> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: HashMap::new(),
         }
     }
 
-    fn get(&self, key: &str) -> Option<V> {
+    pub(crate) fn get(&self, key: &str) -> Option<V> {
         let (added, value) = self.entries.get(key)?;
         (added.elapsed() < PREVIEW_CACHE_TTL).then(|| value.clone())
     }
 
     /// Adds the value. When the cache is full, it removes the old values
     /// first, and all the values when that is not sufficient.
-    fn insert(&mut self, key: String, value: V) {
+    pub(crate) fn insert(&mut self, key: String, value: V) {
         if self.entries.len() >= PREVIEW_CACHE_SIZE {
             self.entries
                 .retain(|_, (added, _)| added.elapsed() < PREVIEW_CACHE_TTL);
@@ -220,7 +218,7 @@ impl Twitch {
             games: RwLock::default(),
             users: std::sync::Mutex::new(Cache::new()),
             names: std::sync::Mutex::new(Cache::new()),
-            top_clips: std::sync::Mutex::new(Cache::new()),
+            top_clips: TopClips::new(),
             offline: false,
             permits: Semaphore::new(MAX_IN_FLIGHT),
             paused_until: std::sync::Mutex::new(None),
@@ -384,23 +382,10 @@ impl Twitch {
         Ok(names)
     }
 
-    /// The clip of the page preview for a search (see
-    /// [`Search::top_clip`]), from the cache or from Twitch.
-    pub async fn top_clip(&self, broadcaster_id: &str, search: &Search) -> Result<Option<TopClip>> {
-        let key = format!(
-            "{:x}",
-            Sha256::digest(format!("{broadcaster_id} {search:?}"))
-        );
-        if let Some(clip) = self.top_clips.lock().expect("not poisoned").get(&key) {
-            return Ok(clip);
-        }
+    /// The clip of the page preview for a search (see [`TopClips::get`]).
+    pub async fn top_clip(&self, broadcaster_id: &str, search: &Search) -> Option<TopClip> {
         let now = Utc::now().timestamp();
-        let clip = search.top_clip(self, broadcaster_id, now).await?;
-        self.top_clips
-            .lock()
-            .expect("not poisoned")
-            .insert(key, clip.clone());
-        Ok(clip)
+        self.top_clips.get(self, broadcaster_id, search, now).await
     }
 
     /// The names of the games with these ids, from the cache or from

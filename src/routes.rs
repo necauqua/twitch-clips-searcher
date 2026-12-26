@@ -203,11 +203,8 @@ async fn clip_lookup(
     search: Search,
     deadline: tokio::time::Instant,
 ) -> Option<TopClip> {
-    let (id, login) = (user.id.clone(), user.login.clone());
-    let lookup =
-        tokio::spawn(
-            async move { or_default(twitch.top_clip(&id, &search).await, &login, "clip") },
-        );
+    let id = user.id.clone();
+    let lookup = tokio::spawn(async move { twitch.top_clip(&id, &search).await });
     match tokio::time::timeout_at(deadline, lookup).await {
         Ok(Ok(clip)) => clip,
         Ok(Err(e)) => {
