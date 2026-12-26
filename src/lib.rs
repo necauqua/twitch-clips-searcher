@@ -7,6 +7,7 @@ pub mod fetch;
 pub mod page;
 pub mod preview;
 pub mod routes;
+pub mod search;
 pub mod twitch;
 
 /// Server configuration, loaded from `CLIPSEARCH_`-prefixed env vars.

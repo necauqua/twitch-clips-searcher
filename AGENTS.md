@@ -17,7 +17,7 @@ https://clips.necauq.ua.
   the pages do not have them and `/sitemap.xml` is a 404.
 - `src/twitch.rs` - the Helix client (app access token, 401/429/5xx
   handling, the cache of the game names, the caches of the page previews:
-  users by login and display names by id, 1 hour, at most 10,000 each)
+  users by login, display names by id and clips by search, 1 hour, at most 10,000 each)
   and `Clip`, the short form of a
   clip that the clients get and keep. All the clients share the rate limit
   of the app token (800 requests a minute): all the requests go through one
@@ -33,14 +33,25 @@ https://clips.necauq.ua.
   streamer must not use the rate limit of Twitch), `/sitemap.xml` (only
   `/`), `/favicon.ico` (a redirect to the SVG icon). The page of a
   streamer waits at most 1 s (`PREVIEW_WAIT`) for the Twitch lookups of
-  its preview; a slower lookup continues and fills the caches. The tests
+  its preview; a slower lookup continues and fills the caches. The clip
+  of the preview has more time (`CLIP_WAIT`, 2.5 s together), but a
+  browser (it sends `Sec-Fetch-Dest`) does not get it: only the servers
+  that make link previews wait for it and use the rate limit. The tests
   use `Twitch::offline()`, of which each request fails at once.
 - `src/preview.rs` - the link previews (Open Graph). The preview of a
-  streamer has the display name and the profile picture, the title search
+  streamer has the display name, a picture, the title search
   in its title, and the other filters of `f` in its description (`Filters`
   reads `f` like `lib.decodeFilters`: a change of the format changes
   both). It names the first 3 categories and clippers, and counts the
-  others.
+  others. The picture is the thumbnail of the most viewed clip that
+  passes the filters, for each sort (a large card). It is the profile
+  picture (a small card) when the link has no filters (the sort and the
+  page are not filters), or when no clip was found in time.
+- `src/search.rs` - the search for that clip: the first one that passes in
+  the at most 1000 most viewed clips of the time range (one query, sorted
+  by views). It copies `parseQuery` and `clipFilter` of `lib.js`: a
+  change of these changes both. The dates are in UTC here, because the
+  time zone of the link is not known.
 - `src/page.rs` - the page (maud) and the CSS (`GLOBAL_CSS` and the
   `css!` blocks of pinkie). The look copies Bootstrap 5 (the original used
   it from a CDN), light and dark from the system preference. A worker

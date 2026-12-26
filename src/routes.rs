@@ -11,7 +11,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Path, Query, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -26,6 +26,7 @@ use crate::{
     fetch::{self, Event},
     page::{self, APP, FAVICON, LIB, STYLE, Site, WORKER},
     preview::{Filters, Names, Preview},
+    search::{Search, TopClip},
     twitch::{Twitch, User},
 };
 
@@ -39,6 +40,13 @@ const MAX_RANGES: usize = 64;
 /// preview. A lookup that takes longer continues, and its names go into
 /// the caches for the next requests.
 const PREVIEW_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest wait of a page for the names and the clip of its link
+/// preview together, when the request is not from a browser (see
+/// [`is_browser`]). The search for a clip can take 10 requests to Twitch of
+/// about 0.3 s, and a chat app does not wait long for a page. It continues
+/// after this time too.
+const CLIP_WAIT: Duration = Duration::from_millis(2500);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -159,15 +167,55 @@ async fn streamer(
     }
     let f = query.f.as_deref();
     let filters = Filters::decode(f.unwrap_or_default());
+    let start = tokio::time::Instant::now();
     let (user, names) = preview_lookup(state.twitch.clone(), &login, &filters).await;
+    let clip = match (&user, Search::new(&filters)) {
+        (Some(user), Some(search)) if !is_browser(request.headers()) => {
+            clip_lookup(state.twitch.clone(), user, search, start + CLIP_WAIT).await
+        }
+        _ => None,
+    };
     let preview = Preview::streamer(
         &login,
         f,
         user.as_ref(),
+        clip.as_ref(),
         &names,
         state.public_url.as_deref(),
     );
     page::page(Some(&login), None, &preview, state.site()).into_response()
+}
+
+/// Whether a browser loads this page for a person, who does not see the
+/// link preview: the page must not wait for its clip, nor use the rate
+/// limit of Twitch for it. The browsers send `Sec-Fetch-Dest`, the servers
+/// that make link previews do not.
+fn is_browser(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-fetch-dest")
+}
+
+/// The most viewed clip of the search, for the picture of the link
+/// preview. After a failure or after the `deadline`, there is none; a
+/// slower search continues and goes into the cache.
+async fn clip_lookup(
+    twitch: Arc<Twitch>,
+    user: &User,
+    search: Search,
+    deadline: tokio::time::Instant,
+) -> Option<TopClip> {
+    let (id, login) = (user.id.clone(), user.login.clone());
+    let lookup =
+        tokio::spawn(
+            async move { or_default(twitch.top_clip(&id, &search).await, &login, "clip") },
+        );
+    match tokio::time::timeout_at(deadline, lookup).await {
+        Ok(Ok(clip)) => clip,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "preview clip lookup failed");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// The streamer and the names of the first categories and clippers of the

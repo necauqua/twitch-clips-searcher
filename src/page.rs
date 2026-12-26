@@ -256,6 +256,10 @@ pub fn page(login: Option<&str>, error: Option<&str>, preview: &Preview, site: S
         margin: 0 auto;
         padding: 0 0.75rem;
     };
+    let card = match &preview.image {
+        Some(image) if image.large => "summary_large_image",
+        _ => "summary",
+    };
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -279,11 +283,12 @@ pub fn page(login: Option<&str>, error: Option<&str>, preview: &Preview, site: S
                 @if let Some(url) = &preview.url {
                     meta property="og:url" content=(url);
                 }
-                @if let Some((image, alt)) = &preview.image {
-                    meta property="og:image" content=(image);
-                    meta property="og:image:alt" content=(alt);
+                @if let Some(image) = &preview.image {
+                    meta property="og:image" content=(image.url);
+                    meta property="og:image:alt" content=(image.alt);
                 }
-                meta name="twitter:card" content="summary";
+                // also Discord shows a large picture only with this
+                meta name="twitter:card" content=(card);
                 @if let Some(website) = website {
                     script type="application/ld+json" { (PreEscaped(website)) }
                 }

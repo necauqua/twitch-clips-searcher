@@ -15,9 +15,13 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use eyre::{Result, bail, eyre};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-use crate::fetch::{ClipSource, Page};
+use crate::{
+    fetch::{ClipSource, Page},
+    search::{Search, TopClip},
+};
 
 const HELIX: &str = "https://api.twitch.tv/helix";
 const TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
@@ -57,6 +61,9 @@ pub struct Twitch {
     users: std::sync::Mutex<Cache<Option<User>>>,
     /// The display names of the users by id, for the page previews.
     names: std::sync::Mutex<Cache<String>>,
+    /// The clips of the page previews (`None`: no clip found), by the hash
+    /// of the broadcaster and the search (a search can be long).
+    top_clips: std::sync::Mutex<Cache<Option<TopClip>>>,
     /// Each request fails at once, without the network (for the tests).
     offline: bool,
     /// The permits of the requests to Helix (see [`MAX_IN_FLIGHT`]).
@@ -213,6 +220,7 @@ impl Twitch {
             games: RwLock::default(),
             users: std::sync::Mutex::new(Cache::new()),
             names: std::sync::Mutex::new(Cache::new()),
+            top_clips: std::sync::Mutex::new(Cache::new()),
             offline: false,
             permits: Semaphore::new(MAX_IN_FLIGHT),
             paused_until: std::sync::Mutex::new(None),
@@ -374,6 +382,25 @@ impl Twitch {
             }
         }
         Ok(names)
+    }
+
+    /// The clip of the page preview for a search (see
+    /// [`Search::top_clip`]), from the cache or from Twitch.
+    pub async fn top_clip(&self, broadcaster_id: &str, search: &Search) -> Result<Option<TopClip>> {
+        let key = format!(
+            "{:x}",
+            Sha256::digest(format!("{broadcaster_id} {search:?}"))
+        );
+        if let Some(clip) = self.top_clips.lock().expect("not poisoned").get(&key) {
+            return Ok(clip);
+        }
+        let now = Utc::now().timestamp();
+        let clip = search.top_clip(self, broadcaster_id, now).await?;
+        self.top_clips
+            .lock()
+            .expect("not poisoned")
+            .insert(key, clip.clone());
+        Ok(clip)
     }
 
     /// The names of the games with these ids, from the cache or from

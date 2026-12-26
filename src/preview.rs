@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use reqwest::Url;
 
-use crate::twitch::User;
+use crate::{search::TopClip, twitch::User};
 
 /// The name of the site, in the titles and the previews.
 pub const SITE_NAME: &str = "Twitch Clips Searcher";
@@ -353,6 +353,17 @@ pub fn absolute(base: &Url, path: &str, f: Option<&str>) -> Option<String> {
     Some(url.into())
 }
 
+/// The picture of a link preview.
+#[derive(Debug, PartialEq)]
+pub struct Image {
+    pub url: String,
+    /// The alternative text.
+    pub alt: String,
+    /// Whether the preview shows it large, above or below the text (a clip),
+    /// or small, next to the text (a profile picture).
+    pub large: bool,
+}
+
 /// The link preview of a page.
 #[derive(Debug, PartialEq)]
 pub struct Preview {
@@ -360,8 +371,7 @@ pub struct Preview {
     pub description: String,
     /// The URL of the page, when the server knows its public URL.
     pub url: Option<String>,
-    /// The URL of the picture and its alternative text.
-    pub image: Option<(String, String)>,
+    pub image: Option<Image>,
 }
 
 /// The description of the site, and of the home page.
@@ -380,12 +390,14 @@ impl Preview {
     }
 
     /// The preview of the page of a streamer with the filters of `f`.
-    /// `user` gives the display name and the picture; without it, the
-    /// preview has the login and no picture.
+    /// The picture is the one of `clip` (the most viewed clip of the
+    /// search), else the profile picture. `user` gives the display name and
+    /// the profile picture; without it, the preview has the login.
     pub fn streamer(
         login: &str,
         f: Option<&str>,
         user: Option<&User>,
+        clip: Option<&TopClip>,
         names: &Names,
         base: Option<&Url>,
     ) -> Self {
@@ -406,11 +418,18 @@ impl Preview {
         } else {
             summary.join(" · ")
         };
-        let image = user.filter(|u| !u.profile_image_url.is_empty()).map(|u| {
-            (
-                u.profile_image_url.clone(),
-                format!("The profile picture of {name}"),
-            )
+        let clip = clip.map(|c| Image {
+            url: c.thumbnail.clone(),
+            alt: format!("The clip “{}”", c.title),
+            large: true,
+        });
+        let image = clip.or_else(|| {
+            let user = user.filter(|u| !u.profile_image_url.is_empty())?;
+            Some(Image {
+                url: user.profile_image_url.clone(),
+                alt: format!("The profile picture of {name}"),
+                large: false,
+            })
         });
         Self {
             title,
@@ -540,6 +559,7 @@ mod tests {
             "xqc",
             Some("sV~funny moment"),
             Some(&user()),
+            None,
             &names(),
             Some(&base),
         );
@@ -549,12 +569,31 @@ mod tests {
             preview.url.as_deref(),
             Some("https://clips.example.com/xqc?f=sV%7Efunny+moment")
         );
-        assert_eq!(preview.image.unwrap().0, "https://example.com/xqc.png");
+        assert_eq!(preview.image.unwrap().url, "https://example.com/xqc.png");
+    }
+
+    #[test]
+    fn the_clip_of_the_search_replaces_the_profile_picture() {
+        let clip = TopClip {
+            title: "Funny".into(),
+            thumbnail: "https://example.com/clip.jpg".into(),
+        };
+        let preview = Preview::streamer(
+            "xqc",
+            Some("~funny"),
+            Some(&user()),
+            Some(&clip),
+            &names(),
+            None,
+        );
+        let image = preview.image.unwrap();
+        assert_eq!(image.url, "https://example.com/clip.jpg");
+        assert!(image.large);
     }
 
     #[test]
     fn the_streamer_preview_without_twitch_has_the_login() {
-        let preview = Preview::streamer("xqc", None, None, &Names::default(), None);
+        let preview = Preview::streamer("xqc", None, None, None, &Names::default(), None);
         assert_eq!(preview.title, "Twitch clips of xqc");
         assert!(preview.description.contains("of xqc by title"));
         assert_eq!(preview.url, None);
@@ -567,6 +606,7 @@ mod tests {
         let preview = Preview::streamer(
             "x",
             Some(&format!("~{search}")),
+            None,
             None,
             &Names::default(),
             None,
