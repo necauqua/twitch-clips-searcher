@@ -296,6 +296,9 @@ pub fn page(login: Option<&str>, error: Option<&str>, preview: &Preview, site: S
                 script type="importmap" { (PreEscaped(import_map)) }
                 script type="module" src=(APP) {}
                 @if let Some(url) = site.goatcounter {
+                    // count the page without its query (the filters), so that
+                    // a streamer has one entry
+                    script { (PreEscaped("window.goatcounter = { path: () => location.pathname };")) }
                     script data-goatcounter=(format!("{url}/count")) async src=(format!("{url}/count.js")) {}
                 }
             }

@@ -12,6 +12,7 @@ https://clips.necauq.ua.
 - `src/lib.rs` - `Config`. The optional `CLIPSEARCH_GOATCOUNTER_URL` (the
   base URL of a GoatCounter site) adds its `count.js` to the `head` of the
   pages; without it (development, tests) there is no analytics script.
+  The pages are counted by their path, without the query (the filters).
   The optional `CLIPSEARCH_PUBLIC_URL` (the URL of the site) gives the
   absolute URLs: the canonical URL, `og:url`, the sitemap; without it,
   the pages do not have them and `/sitemap.xml` is a 404.
